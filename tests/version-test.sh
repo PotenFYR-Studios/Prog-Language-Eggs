@@ -145,6 +145,9 @@ LANGUAGE_VERSION=3.12 inst go latest
 eq "LANGUAGE_VERSION does not leak into other engines" "1.27.10|$RT/go1.27.10/bin" "$(cat "$RT/.active/go")"
 inst go 1.27.9; eq "failed download is reported" 1 $?
 eq "failed download keeps the active version" "1.27.10|$RT/go1.27.10/bin" "$(cat "$RT/.active/go")"
+printf '#!/bin/sh\necho "libatomic.so.1: cannot open shared object file"; exit 127\n' > "$RT/go1.28rc1/bin/go"
+inst go 1.28rc1; eq "a runtime that cannot run is refused" 1 $?
+eq "and is not activated" "1.27.10|$RT/go1.27.10/bin" "$(cat "$RT/.active/go")"
 inst custom 'https://example.com/cust.tar.gz?sig=a/b'; eq "custom URL is accepted" 0 $?
 eq "custom archive bin is active" "$RT/custom/bin" "$(cut -d'|' -f2 "$RT/.active/custom")"
 eq "scratch is cleaned" "" "$(ls "$WORK_DIR/.scratch")"

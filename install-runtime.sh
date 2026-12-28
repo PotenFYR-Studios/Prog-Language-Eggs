@@ -248,10 +248,8 @@ case "${LANG_LOWER}" in
         [[ "${NODE_VER}" == *nightly* ]] && NODE_BASE="https://nodejs.org/download/nightly"
         NODE_FILE="node-${NODE_VER}-linux-${ARCH_NODE}.tar.xz"
         NODE_SHA=$(curl -fsSL --max-time 30 "${NODE_BASE}/${NODE_VER}/SHASUMS256.txt" 2>/dev/null | awk -v f="${NODE_FILE}" '$2 == f {print $1}') || true
-        if install_archive "${NODE_BASE}/${NODE_VER}/${NODE_FILE}" "${TARGET_BASE}/node-${NODE_VER}" bin/node "Node.js ${NODE_VER}" "${NODE_SHA}"; then
-            PATH="${DEST_DIR}/bin:${PATH}" npm install -g --prefix "${DEST_DIR}" --no-fund --no-audit npm pnpm yarn typescript ts-node tsx nodemon pm2 >/dev/null 2>&1 \
-                || warn "Could not preinstall pnpm/yarn/tsx/pm2 for Node.js ${NODE_VER}; the image copies stay available."
-        fi
+        # pnpm, yarn, tsx and pm2 come from the image and run on whichever node is active
+        install_archive "${NODE_BASE}/${NODE_VER}/${NODE_FILE}" "${TARGET_BASE}/node-${NODE_VER}" bin/node "Node.js ${NODE_VER}" "${NODE_SHA}" || true
         ;;
 
     bun)
@@ -461,6 +459,20 @@ esac
 if [ -n "${DEST_DIR:-}" ] && [ -d "${DEST_DIR}" ]; then
     BIN_DIR="${DEST_DIR}"
     [ -d "${DEST_DIR}/bin" ] && BIN_DIR="${DEST_DIR}/bin"
+    # Activate only what really runs here (newer builds can need libraries the image
+    # lacks); otherwise the version in the image stays in charge.
+    case "${LANG_LOWER}" in
+        node|bun|deno|dotnet|swift|julia|dart|gleam|nim) SMOKE=("${LANG_LOWER}" --version) ;;
+        python)        SMOKE=(python3 --version) ;;
+        java)          SMOKE=(java -version) ;;
+        rust)          SMOKE=(rustc --version) ;;
+        go|zig|odin)   SMOKE=("${LANG_LOWER}" version) ;;
+        *)             SMOKE=() ;;
+    esac
+    if [ "${#SMOKE[@]}" -gt 0 ]; then
+        SMOKE_OUT="$(cd "${RUN_SCRATCH}" && timeout 60 "${BIN_DIR}/${SMOKE[0]}" "${SMOKE[1]}" 2>&1 </dev/null)" \
+            || fail "${LANG_LOWER} ${VERSION_REQ} does not run on this image: $(printf '%s' "${SMOKE_OUT}" | head -n1)"
+    fi
     mkdir -p "${TARGET_BASE}/bin" "${TARGET_BASE}/.active" 2>/dev/null || true
     for bin in "${BIN_DIR}"/*; do
         [ -f "${bin}" ] && [ -x "${bin}" ] && ln -sf "${bin}" "${TARGET_BASE}/bin/$(basename "${bin}")" 2>/dev/null || true
