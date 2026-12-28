@@ -172,8 +172,60 @@ LANGUAGE=python3; eq "LANGUAGE alias" python "$(detect_language)"
 cd "$TMP/ws" || exit 1
 DEV_MODE=0 CUSTOM_COMMAND="" EXTRA_ARGS="" MAIN_FILE=auto; touch main.go go.mod helper.go
 RESOLVED_MAIN="$(resolve_main_file)"; eq "go module runs the package" "go run ./. " "$(construct_run_cmd)"
+mkdir -p src; touch src/app.ts src/main.ts index.js
+main_for() { DETECTED_LANG="$1"; printf '{"scripts":{"start":"%s"}}' "$2" > package.json; resolve_main_file; }
+eq "bun start script" src/main.ts "$(main_for bun 'bun src/main.ts')"
+eq "typescript start script" src/main.ts "$(main_for typescript 'tsx --enable-source-maps ./src/main.ts')"
+eq "start script that is not a plain file" index.js "$(main_for nodejs 'next start')"
+eq "start script with a missing file" src/app.ts "$(main_for typescript 'node dist/main.js')"
+rm -rf src index.js package.json
 DETECTED_LANG=lua; touch bot.lua; eq "lua entry file" bot.lua "$(resolve_main_file)"
 cd "$ROOT" || exit 1
+
+echo "== V3b: .env reaches the app =="
+mkdir -p "$TMP/env"; cat > "$TMP/env/show" <<'E'
+#!/usr/bin/env bash
+for k in "$@"; do printf '%s=<%s>\n' "$k" "${!k-unset}"; done
+E
+cat > "$TMP/env/.env" <<'E'
+# comment
+PF_URL=postgres://u:p#1$x@db:5432/app?sslmode=disable
+export PF_NOTE = plain text   # trailing comment
+PF_EMPTY= # nothing
+PF_JSON='{"a": "b # c"}'
+PF_KEY="-----BEGIN-----\nMIIabc==\n-----END-----"
+PF_MULTI="one
+PF_JUNK=two"
+PF_CMD=$(touch pwned)
+PF_PANEL=from-file
+PF_DUP=1
+PF_DUP=2
+UID=5
+E
+printf 'PF_CRLF=win\r\nPF_LAST=end' >> "$TMP/env/.env"
+envrun() { ( cd "$TMP/env" && export PF_PANEL=from-panel && WORK_DIR="$PWD" run_with_env "bash ./show $*" 2>&1 | grep -v '^Loaded' ); }
+eq "url with # and \$ is literal" 'PF_URL=<postgres://u:p#1$x@db:5432/app?sslmode=disable>' "$(envrun PF_URL)"
+eq "export prefix, spaces, comment" 'PF_NOTE=<plain text>' "$(envrun PF_NOTE)"
+eq "empty value" 'PF_EMPTY=<>' "$(envrun PF_EMPTY)"
+eq "quoted JSON" 'PF_JSON=<{"a": "b # c"}>' "$(envrun PF_JSON)"
+eq "\\n in double quotes" $'PF_KEY=<-----BEGIN-----\nMIIabc==\n-----END----->' "$(envrun PF_KEY)"
+eq "multi-line value" $'PF_MULTI=<one\nPF_JUNK=two>\nPF_JUNK=<unset>' "$(envrun PF_MULTI PF_JUNK)"
+eq "values are never executed" 'PF_CMD=<$(touch pwned)> no' "$(envrun PF_CMD) $([ -e "$TMP/env/pwned" ] && echo yes || echo no)"
+eq "panel value wins, last duplicate wins" $'PF_PANEL=<from-panel>\nPF_DUP=<2>' "$(envrun PF_PANEL PF_DUP)"
+eq "CRLF and missing final newline" $'PF_CRLF=<win>\nPF_LAST=<end>' "$(envrun PF_CRLF PF_LAST)"
+eq "AUTO_ENV_INJECT=0 turns it off" 'PF_DUP=<unset>' "$(AUTO_ENV_INJECT=0; envrun PF_DUP)"
+hook="$(cd "$TMP/env" || exit; export WORK_DIR="$PWD"; PF_LAST=launcher; echo 'NODE_ENV=production' >> .env.hook; { cat .env; echo; cat .env.hook; } > .env.new; cp .env .env.bak; mv .env.new .env; rm .env.hook; unset NODE_ENV
+    run_with_env 'echo "$PF_DUP $PF_LAST ${NODE_ENV-none}"; export PF_MADE=kept; false' hook; echo "rc=$? made=$PF_MADE dup=${PF_DUP-gone} last=$PF_LAST"; mv .env.bak .env)"
+eq "hook gets .env and cleans up after itself" $'2 launcher none\nrc=1 made=kept dup=gone last=launcher' "$hook"
+echo 'PF_DUP=local' > "$TMP/env/.env.local"; echo 'PF_LAST=x' > "$TMP/env/.env.example"
+eq "other languages ignore .env.local" 'PF_DUP=<2>' "$(envrun PF_DUP)"
+touch "$TMP/env/package.json"
+eq "a framework's .env.local keeps priority" $'PF_DUP=<unset>\nPF_LAST=<end>' "$(envrun PF_DUP PF_LAST)"
+echo 'web: bash ./show PF_LAST' > "$TMP/env/Procfile"
+for l in 0 1; do
+    eq "Procfile process gets .env (PROCFILE_LOGS=$l)" yes "$(cd "$TMP/env" || exit; export WORK_DIR="$PWD" PROCFILE_LOGS=$l PROCFILE_RESTART=0 PROC_PIDS="" PROC_NAMES="" PROC_FAILED=""
+        run_procfile 2>&1 | grep -q 'PF_LAST=<end>' && echo yes || echo no)"
+done
 
 echo "== V4: entrypoint pins =="
 { python3 tests/extract_funcs.py entrypoint.sh 2>/dev/null || python tests/extract_funcs.py entrypoint.sh; } > "$TMP/e.sh"

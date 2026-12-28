@@ -165,6 +165,72 @@ terminate_process_tree() {
     wait "${root_pid}" 2>/dev/null || true
 }
 
+# run_with_env <command> [hook]: runs a user command with the values of .env in
+# its environment, because most languages never read that file themselves. Values
+# are taken literally (never executed) and anything already set, e.g. by the
+# panel, wins. The app itself must be started in a subshell. A hook (pre-run,
+# build, ...) may run in the launcher, so its exports and cd still carry over:
+# launcher variables are then left alone and the loaded values removed again.
+run_with_env() {
+    local _pf_cmd="$1" _pf_line _pf_key _pf_val _pf_q _pf_end _pf_f _pf_seen=" " _pf_layers=() _pf_rc
+    local -A _pf_loaded=()
+    if [ "${AUTO_ENV_INJECT:-1}" = "1" ] && [ -r "${WORK_DIR}/.env" ]; then
+        # Node, PHP and Ruby frameworks let .env.local & co. override .env, but
+        # never the real environment: leave keys defined there to the framework.
+        if [ -f "${WORK_DIR}/package.json" ] || [ -f "${WORK_DIR}/composer.json" ] || [ -f "${WORK_DIR}/Gemfile" ]; then
+            for _pf_f in "${WORK_DIR}"/.env.*; do
+                case "${_pf_f}" in *.example|*.sample|*.template|*.dist) continue ;; esac
+                [ -f "${_pf_f}" ] && _pf_layers+=("${_pf_f}")
+            done
+        fi
+        while IFS= read -r _pf_line || [ -n "${_pf_line}" ]; do
+            _pf_line="${_pf_line%$'\r'}"
+            [[ "${_pf_line}" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+            _pf_key="${BASH_REMATCH[2]}"; _pf_val="${BASH_REMATCH[3]}"; _pf_q="${_pf_val:0:1}"
+            case "${_pf_q}" in
+                \"|\')
+                    # Quoted: up to the closing quote, which may be lines away.
+                    _pf_val="${_pf_val:1}"; _pf_end="^(.*)${_pf_q}[[:space:]]*(#.*)?\$"
+                    while ! [[ "${_pf_val}" =~ ${_pf_end} ]]; do
+                        IFS= read -r _pf_line || [ -n "${_pf_line}" ] || break
+                        _pf_val+=$'\n'"${_pf_line%$'\r'}"
+                    done
+                    if ! [[ "${_pf_val}" =~ ${_pf_end} ]]; then
+                        warn ".env: the quote opened in ${_pf_key} is never closed - ignoring it and the lines after it."
+                        continue
+                    fi
+                    _pf_val="${BASH_REMATCH[1]}"
+                    if [ "${_pf_q}" = '"' ]; then
+                        _pf_val="${_pf_val//\\n/$'\n'}"; _pf_val="${_pf_val//\\\"/\"}"
+                    fi ;;
+                \#) _pf_val="" ;;
+                *)
+                    _pf_val="${_pf_val%%[[:space:]]#*}"
+                    _pf_val="${_pf_val%"${_pf_val##*[![:space:]]}"}" ;;
+            esac
+            case "${_pf_seen}" in
+                *" ${_pf_key} "*) ;;
+                *) printenv "${_pf_key}" >/dev/null && continue
+                   if [ "${2:-}" = "hook" ]; then
+                       # NODE_ENV=production would make npm skip build tools.
+                       [ "${_pf_key}" = "NODE_ENV" ] || [ -n "${!_pf_key+x}" ] && continue
+                   fi
+                   [ "${#_pf_layers[@]}" -gt 0 ] && grep -qE "^[[:space:]]*(export[[:space:]]+)?${_pf_key}[[:space:]]*=" "${_pf_layers[@]}" && continue ;;
+            esac
+            # Fails only for bash's read-only names (UID, ...); those are skipped.
+            { export "${_pf_key}=${_pf_val}"; } 2>/dev/null && { _pf_seen+="${_pf_key} "; _pf_loaded["${_pf_key}"]="${_pf_val}"; }
+        done < "${WORK_DIR}/.env"
+        [ "${_pf_seen}" = " " ] || [ "${2:-}" = "hook" ] || log "Loaded from .env:${_pf_seen% }"
+    fi
+    eval "${_pf_cmd}"; _pf_rc=$?
+    if [ "${2:-}" = "hook" ]; then
+        for _pf_key in "${!_pf_loaded[@]}"; do
+            [ "${!_pf_key-}" = "${_pf_loaded[${_pf_key}]}" ] && unset "${_pf_key}"
+        done
+    fi
+    return "${_pf_rc}"
+}
+
 handle_signal() {
     # Ignore further signals during shutdown to prevent recursion
     trap '' SIGTERM SIGINT SIGHUP SIGQUIT
@@ -219,7 +285,7 @@ handle_signal() {
 
     if [ -n "${POST_RUN_COMMAND:-}" ]; then
         log "Executing POST_RUN_COMMAND: ${POST_RUN_COMMAND}..."
-        eval "${POST_RUN_COMMAND}" || true
+        run_with_env "${POST_RUN_COMMAND}" hook || true
     fi
 
     ok "Application process stopped cleanly"
@@ -1739,11 +1805,11 @@ run_procfile() {
             export PROCESS_NAME="${name}"
             export SERVER_PORT PORT FEATHER_PORT PUFFER_PORT HTTP_PORT
             if [ "${PROCFILE_LOGS}" = "1" ]; then
-                stdbuf -oL -eL eval "${cmd}" 2>&1 \
+                run_with_env "${cmd}" 2>&1 \
                     | tee -a "${WORK_DIR}/.logs/processes/${name}.log" \
                     | while IFS= read -r line; do printf "\033[1;36m[%s]\033[0m %s\n" "${name}" "${line}"; done
             else
-                eval "${cmd}" 2>&1 \
+                run_with_env "${cmd}" 2>&1 \
                     | while IFS= read -r line; do printf "\033[1;36m[%s]\033[0m %s\n" "${name}" "${line}"; done
             fi
         ) &
@@ -1779,7 +1845,7 @@ run_procfile() {
                 sleep "${count}"   # linear backoff: 1s, 2s, 3s...
                 (
                     export PROCESS_NAME="${n}"
-                    eval "$(grep -E "^${n}:" "${procfile}" | head -n1 | sed -E 's/^[^:]+:[[:space:]]*//')" 2>&1 \
+                    run_with_env "$(grep -E "^${n}:" "${procfile}" | head -n1 | sed -E 's/^[^:]+:[[:space:]]*//')" 2>&1 \
                         | while IFS= read -r line; do printf "\033[1;36m[%s]\033[0m %s\n" "${n}" "${line}"; done
                 ) &
                 new_pids="${new_pids} $!"; new_names="${new_names} ${n}"
@@ -2370,7 +2436,7 @@ ensure_local_runtime
 # -----------------------------------------------------------------------------
 if [ -n "${PRE_RUN_COMMAND}" ]; then
     log "Executing PRE_RUN_COMMAND: ${PRE_RUN_COMMAND}..."
-    eval "${PRE_RUN_COMMAND}" || warn "Pre-run command finished with non-zero status"
+    run_with_env "${PRE_RUN_COMMAND}" hook || warn "Pre-run command finished with non-zero status"
     ok "Pre-run command finished"
 fi
 
@@ -2447,7 +2513,7 @@ if [ "${AUTO_INSTALL_DEPS}" = "1" ]; then
         log "Running CUSTOM_INSTALL_COMMAND: ${CUSTOM_INSTALL_COMMAND} (full output: .logs/dependency-install.log)"
         # Subshell guard: a custom command that calls `exit` must abort only
         # the install step, never the launcher itself.
-        if ( eval "${CUSTOM_INSTALL_COMMAND}" ) >>"${_dep_log}" 2>&1; then
+        if ( run_with_env "${CUSTOM_INSTALL_COMMAND}" hook ) >>"${_dep_log}" 2>&1; then
             ok "Custom install command finished"
         else
             _dep_rc=$?
@@ -2678,7 +2744,7 @@ fi
 phase "Build Step"
 if [ -n "${BUILD_COMMAND}" ]; then
     log "Executing BUILD_COMMAND: ${BUILD_COMMAND}..."
-    if eval "${BUILD_COMMAND}"; then
+    if run_with_env "${BUILD_COMMAND}" hook; then
         ok "Build step finished"
     else
         warn "BUILD_COMMAND failed (exit $?) - check output above for the compiler error."
@@ -2693,11 +2759,30 @@ fi
 # -----------------------------------------------------------------------------
 # 9. Entrypoint & Execution Dispatch
 # -----------------------------------------------------------------------------
+# The file that package.json's "start" script runs, e.g. "bun src/main.ts".
+# Prints nothing unless it is a plain "<runtime> [flags] <file>" with that file.
+_start_script_file() { # _start_script_file <extension regex>
+    [ -f package.json ] || return 0
+    local cmd
+    cmd="$(jq -r '.scripts.start // empty' package.json 2>/dev/null)"
+    [[ "${cmd}" =~ ^(node|bun|tsx|ts-node)([[:space:]]+run)?([[:space:]]+-[^[:space:]]+)*[[:space:]]+([A-Za-z0-9_./-]+\.($1))$ ]] || return 0
+    [ -f "${BASH_REMATCH[4]}" ] && printf '%s\n' "${BASH_REMATCH[4]#./}"
+    return 0
+}
+
 resolve_main_file() {
     if [ "${MAIN_FILE}" != "auto" ] && [ -n "${MAIN_FILE}" ]; then
         echo "${MAIN_FILE}"
         return
     fi
+
+    local _start=""
+    case "${DETECTED_LANG}" in
+        nodejs|javascript|js) _start="$(_start_script_file 'js|mjs|cjs')" ;;
+        typescript|ts)        _start="$(_start_script_file 'ts|mts|tsx')" ;;
+        bun)                  _start="$(_start_script_file 'ts|mts|tsx|js|mjs|cjs|jsx')" ;;
+    esac
+    [ -n "${_start}" ] && echo "${_start}" && return
 
     case "${DETECTED_LANG}" in
         nodejs|javascript|js)
@@ -2713,7 +2798,7 @@ resolve_main_file() {
             echo "src/index.ts"
             ;;
         bun)
-            for f in index.ts index.js src/index.ts src/index.js app.ts server.ts main.ts; do
+            for f in index.ts index.js src/index.ts src/index.js app.ts server.ts main.ts src/app.ts src/server.ts src/main.ts; do
                 [ -f "$f" ] && echo "$f" && return
             done
             echo "index.ts"
@@ -3598,7 +3683,7 @@ while [ "${RUN_LOOP}" -eq 1 ]; do
     log "Starting application process..."
     printf "%b>>> %s%b\n\n" "${C_GREEN}${C_BOLD}" "${RUN_CMD}" "${C_RESET}"
 
-    eval "${RUN_CMD}" &
+    run_with_env "${RUN_CMD}" &
     CHILD_PID=$!
     mkdir -p "${WORK_DIR}/.logs" 2>/dev/null || true
     printf '%s' "${CHILD_PID}" > "${WORK_DIR}/.logs/.app-pid" 2>/dev/null || true
@@ -3664,7 +3749,7 @@ while [ "${RUN_LOOP}" -eq 1 ]; do
         ok "Git Auto-Update: new commits applied - restarting application."
         if [ -n "${POST_RUN_COMMAND}" ]; then
             log "Executing POST_RUN_COMMAND: ${POST_RUN_COMMAND}..."
-            eval "${POST_RUN_COMMAND}" || true
+            run_with_env "${POST_RUN_COMMAND}" hook || true
         fi
         continue
     fi
@@ -3688,7 +3773,7 @@ while [ "${RUN_LOOP}" -eq 1 ]; do
             print_crash_diagnostics "${EXIT_CODE}"
         fi
         if [ -n "${POST_RUN_COMMAND}" ]; then
-            eval "${POST_RUN_COMMAND}" || true
+            run_with_env "${POST_RUN_COMMAND}" hook || true
         fi
         exit "${EXIT_CODE}"
     fi

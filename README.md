@@ -456,7 +456,7 @@ graph LR
 | Variable | Default | Editable | Description |
 |---|---|:---:|---|
 | `SERVER_PORT` | *assigned* | 🔒 Admin | Primary network port allocated by the panel. |
-| `AUTO_ENV_INJECT` | `1` | ✅ | Injects correct `PORT` and `HOST` variables into `.env`. |
+| `AUTO_ENV_INJECT` | `1` | ✅ | Injects correct `PORT` and `HOST` variables into `.env`, and passes every value in `.env` to your app and your install, build, pre-run and post-run commands as environment variables, in any language. Values set by the panel win. |
 | `GIT_REPO` | *empty* | ✅ | Git repository to clone and synchronize on boot (and, with `GIT_AUTO_UPDATE`, while running). |
 | `GIT_BRANCH` | `main` | ✅ | Branch to track and fetch. |
 | `GIT_AUTH_TOKEN` | *empty* | ✅ | Personal access token for private repos (redacted in logs; a bad token no longer blocks public repos). |

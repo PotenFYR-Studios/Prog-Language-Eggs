@@ -178,6 +178,17 @@ tmp_out=$(docker run --rm --tmpfs /tmp:size=1m -v "$VOL:/home/container" \
 echo "$tmp_out" | grep -q "^BIGTMP_OK" && ok "8MB temp file written with a 1MB /tmp" || { bad "temp files still use /tmp"; echo "$tmp_out" | tail -20; }
 docker run --rm -v "$VOL:/home/container" "$IMG" rm -f /home/container/bigtmp.js >/dev/null 2>&1
 
+# ------------------------------------------------------- T7c: .env VALUES
+echo "== T7c: .env values reach the app =="
+docker run --rm -v "$VOL:/home/container" "$IMG" bash -c '
+    echo "PF_DB=postgres://u:p@db/app" >> /home/container/.env
+    echo "console.log(\"DB=\" + process.env.PF_DB)" > /home/container/showenv.js' >/dev/null 2>&1
+env_out=$(docker run --rm -v "$VOL:/home/container" \
+    -e LANGUAGE=nodejs -e MAIN_FILE=showenv.js -e AUTO_INSTALL_DEPS=0 \
+    -e AUTO_UPDATE_EGG=0 -e SERVER_PORT=25567 "$IMG" 2>&1)
+echo "$env_out" | grep -q "^DB=postgres://u:p@db/app" && ok ".env value visible to the app" || { bad ".env value missing"; echo "$env_out" | tail -20; }
+docker run --rm -v "$VOL:/home/container" "$IMG" bash -c 'rm -f /home/container/showenv.js; sed -i "/^PF_DB=/d" /home/container/.env' >/dev/null 2>&1
+
 # ------------------------------------------------------------- T8: GIT FAILURE
 # The test volume carries files from earlier tests, so the launcher uses the
 # fetch-over-existing-files sync path (no .git): assert BOTH sync paths' failure
