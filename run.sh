@@ -918,20 +918,46 @@ fi
 #   * HTTPS-only: plain-http update URLs are rejected (tampered downloads).
 #   * Skipped when the entrypoint already ran the check this boot (EGG_UPDATE_CHECKED)
 #     so panels boot fast instead of paying for a second network round-trip.
-#   * The launcher currently executing is NEVER overwritten in place (bash
-#     reads scripts lazily - overwriting the running file corrupts execution).
-#     A newer copy is staged at .potenfyr/run.sh.update with its sha256 in
-#     .potenfyr/launcher-hash, which the entrypoint promotes & verifies on the
-#     NEXT boot.
+#   * A download is used only if it is ours and parses (bash -n): a broken push
+#     or an HTML error page must never take servers down.
+#   * The new launcher replaces the old one by rename (bash keeps reading the old
+#     inode) and takes over at once: /opt/potenfyr does not survive the container.
 #   * URL ending in .sh replaces the launcher directly; any other URL is
 #     treated as the raw egg JSON and the launcher is refreshed from the same
 #     branch. Any failure is non-fatal: the installed launcher keeps running.
-if [ "${EGG_UPDATE_CHECKED:-0}" != "1" ]; then
-    EGG_UPDATE_URL="${EGG_UPDATE_URL:-https://raw.githubusercontent.com/PotenFYR-Studios/Prog-Language-Eggs/master/egg-programming-multi.json}"
-    # This repository has no "main" branch; panels that stored such a URL never updated.
-    EGG_UPDATE_URL="${EGG_UPDATE_URL/Prog-Language-Eggs\/main\//Prog-Language-Eggs/master/}"
-    AUTO_UPDATE_EGG="${AUTO_UPDATE_EGG:-1}"
+EGG_UPDATE_URL="${EGG_UPDATE_URL:-https://raw.githubusercontent.com/PotenFYR-Studios/Prog-Language-Eggs/master/egg-programming-multi.json}"
+# This repository has no "main" branch; panels that stored such a URL never updated.
+EGG_UPDATE_URL="${EGG_UPDATE_URL/Prog-Language-Eggs\/main\//Prog-Language-Eggs/master/}"
+AUTO_UPDATE_EGG="${AUTO_UPDATE_EGG:-1}"
 
+# egg_script_ok <file>: normalise line endings, then accept only our own valid bash.
+egg_script_ok() {
+    [ -s "$1" ] && sed -i 's/\r$//' "$1" 2>/dev/null \
+        && head -n1 "$1" | grep -q '^#!.*bash' && grep -q "PotenFYR Studios" "$1" && bash -n "$1" 2>/dev/null
+}
+
+# refresh_tools <base url>: the installer and resolver used to change only with the
+# Docker image. Both are replaced or neither, so they always match each other.
+TOOLS_DIR="/usr/local/bin"
+refresh_tools() {
+    local dir="/opt/potenfyr" f pids=()
+    [ -w "${dir}" ] || dir="${POTENFYR_SCRATCH:-${WORK_DIR}/.scratch}"
+    dir="${dir}/tools"
+    mkdir -p "${dir}" 2>/dev/null || return 1
+    for f in install-runtime.sh resolve-version.sh; do
+        curl -fsSL --retry 1 --max-time 15 "$1/${f}" -o "${dir}/${f}.new" 2>/dev/null & pids+=($!)
+    done
+    wait "${pids[@]}"
+    for f in install-runtime.sh resolve-version.sh; do
+        egg_script_ok "${dir}/${f}.new" || { rm -f "${dir}"/*.new; return 1; }
+    done
+    for f in install-runtime.sh resolve-version.sh; do
+        chmod +x "${dir}/${f}.new" && mv -f "${dir}/${f}.new" "${dir}/${f}" || return 1
+    done
+    TOOLS_DIR="${dir}"
+}
+
+if [ "${EGG_UPDATE_CHECKED:-0}" != "1" ]; then
     # Servers created before these variables existed: persist the defaults so
     # the variables show up (and stay editable) in the panel's Startup tab.
     if ! grep -qE '^EGG_UPDATE_URL=' "${CONF_FILE}" 2>/dev/null; then
@@ -955,7 +981,6 @@ if [ "${EGG_UPDATE_CHECKED:-0}" != "1" ]; then
                 mkdir -p "${_egg_state}" 2>/dev/null || true
             fi
             _egg_target="${_egg_state}/run.sh"
-            _egg_stage="${_egg_state}/run.sh.update"
             _egg_hashfile="${_egg_state}/egg-hash"
             _egg_lhash="${_egg_state}/launcher-hash"
             _egg_tmp="$(mktemp -p "${POTENFYR_SCRATCH:-${WORK_DIR:-${PWD}}/.scratch}" 2>/dev/null || echo "${POTENFYR_SCRATCH:-${WORK_DIR:-${PWD}}/.scratch}/potenfyr-egg.$$")"
@@ -965,37 +990,36 @@ if [ "${EGG_UPDATE_CHECKED:-0}" != "1" ]; then
             esac
             # Compare the launcher itself, not the egg JSON: a run.sh-only
             # commit leaves the JSON untouched and used to be missed forever.
-            if curl -fsSL --retry 1 --max-time 15 "${_egg_probe}" -o "${_egg_tmp}" 2>/dev/null && [ -s "${_egg_tmp}" ] && grep -q "PotenFYR Studios" "${_egg_tmp}" 2>/dev/null; then
-                sed -i 's/$//' "${_egg_tmp}" 2>/dev/null || true
-                _egg_hash_new="$(sha256sum "${_egg_tmp}" 2>/dev/null | cut -d' ' -f1)"
-                _egg_hash_old="$(cat "${_egg_hashfile}" 2>/dev/null || sha256sum /usr/local/bin/run.sh 2>/dev/null | cut -d' ' -f1)"
-                if [ -n "${_egg_hash_new}" ] && [ "${_egg_hash_new}" != "${_egg_hash_old}" ]; then
-                    # Never overwrite the launcher file we are executing.
-                    if [ "${_self}" = "$(readlink -f "${_egg_target}" 2>/dev/null || echo "${_egg_target}")" ]; then
-                        _egg_target="${_egg_stage}"
-                    fi
-                    if cp "${_egg_tmp}" "${_egg_target}" 2>/dev/null; then
-                        chmod +x "${_egg_target}" 2>/dev/null || true
-                        echo "${_egg_hash_new}" > "${_egg_hashfile}" 2>/dev/null || true
-                        # Record the launcher's own sha256 so the entrypoint
-                        # can verify integrity before ever executing it.
-                        sha256sum "${_egg_target}" 2>/dev/null | cut -d' ' -f1 > "${_egg_lhash}" 2>/dev/null || true
-                        ok "Egg updated from ${_egg_probe} - new launcher becomes active on next start."
-                    else
-                        warn "Egg self-update failed (target not writable): ${_egg_target}"
-                    fi
-                else
+            if curl -fsSL --retry 1 --max-time 15 "${_egg_probe}" -o "${_egg_tmp}" 2>/dev/null && egg_script_ok "${_egg_tmp}"; then
+                _egg_hash_new="$(sha256sum "${_egg_tmp}" | cut -d' ' -f1)"
+                if [ "${_egg_hash_new}" = "$(sha256sum "${_self}" 2>/dev/null | cut -d' ' -f1)" ]; then
                     info "Egg is up to date."
+                elif cp "${_egg_tmp}" "${_egg_target}.new" 2>/dev/null && mv -f "${_egg_target}.new" "${_egg_target}" 2>/dev/null; then
+                    chmod +x "${_egg_target}" 2>/dev/null || true
+                    echo "${_egg_hash_new}" > "${_egg_hashfile}" 2>/dev/null || true
+                    # The entrypoint verifies this before ever executing the file.
+                    echo "${_egg_hash_new}" > "${_egg_lhash}" 2>/dev/null || true
+                    rm -f "${_egg_tmp}"
+                    ok "Egg updated from ${_egg_probe} - switching to the new launcher."
+                    export EGG_UPDATE_CHECKED=1
+                    exec bash "${_egg_target}" "$@"
+                else
+                    warn "Egg self-update failed (target not writable): ${_egg_target}"
                 fi
             else
-                warn "EGG_UPDATE_URL fetch failed (${_egg_probe}) - continuing with installed launcher."
+                warn "EGG_UPDATE_URL gave no usable launcher (${_egg_probe}) - continuing with the installed one."
             fi
             rm -f "${_egg_tmp}" 2>/dev/null || true
-            unset _egg_tmp _egg_probe _egg_hash_new _egg_hash_old _egg_target _egg_stage _egg_hashfile _egg_lhash _egg_state _self
+            unset _egg_tmp _egg_probe _egg_hash_new _egg_target _egg_hashfile _egg_lhash _egg_state _self
         else
             warn "EGG_UPDATE_URL must be an https:// URL - self-update disabled for safety."
         fi
     fi
+fi
+
+# Not behind EGG_UPDATE_CHECKED: entrypoints in older images only fetch run.sh.
+if [ "${AUTO_UPDATE_EGG}" = "1" ] && [[ "${EGG_UPDATE_URL}" =~ ^https:// ]] && command -v curl >/dev/null 2>&1; then
+    refresh_tools "${EGG_UPDATE_URL%/*}" || info "Runtime installer update unavailable - using the copy in the image."
 fi
 
 # -----------------------------------------------------------------------------
@@ -1948,7 +1972,7 @@ resolve_runtime_version() {
     # stdout is the return value: every message here must go to stderr.
     local lang="$1" req="${RUNTIME_VERSION:-latest}" out
 
-    local resolver="/usr/local/bin/resolve-version.sh"
+    local resolver="${TOOLS_DIR}/resolve-version.sh"
     [ -f "${resolver}" ] || resolver="/resolve-version.sh"
     if [ ! -f "${resolver}" ]; then
         mkdir -p ${POTENFYR_SCRATCH:-${WORK_DIR:-${PWD}}/.scratch}/launcher 2>/dev/null || true
@@ -1980,7 +2004,7 @@ env_series_of() { # compatibility domain: which versions share one environment f
         golang|go)
             if [ -n "${mm}" ]; then echo "go${mm}"; else echo "current"; fi ;;
         java)
-            [[ "${r}" =~ ^[0-9]+ ]] && echo "jdk${r%%.*}" || echo "current" ;;
+            [[ "${r}" =~ ^[0-9]+ ]] && echo "jdk${r%%[!0-9]*}" || echo "current" ;;
         dotnet)
             if [ -n "${mm}" ]; then echo "net${mm}"; elif [[ "${r}" =~ ^[0-9]+$ ]]; then echo "net${r}.0"; else echo "current"; fi ;;
         bun|deno|php|ruby|zig|dart|swift|julia|nim)
@@ -2119,10 +2143,10 @@ if [ -n "${CUSTOM_RUNTIME_URL:-}" ]; then
         fail "CUSTOM_RUNTIME_URL must be a valid http(s) URL (got: $(redact_url "${CUSTOM_RUNTIME_URL}"))."
     fi
     # The entrypoint normally installed it already this boot
-    if [ -f /usr/local/bin/install-runtime.sh ] \
+    if [ -f "${TOOLS_DIR}/install-runtime.sh" ] \
             && ! active_runtime_bin custom "$(printf '%s' "${CUSTOM_RUNTIME_URL}" | sha256sum | cut -c1-16)" >/dev/null; then
         log "Downloading and configuring custom runtime from $(redact_url "${CUSTOM_RUNTIME_URL}")..."
-        /usr/local/bin/install-runtime.sh "custom" "${CUSTOM_RUNTIME_URL}" "${WORK_DIR}/.runtimes" || true
+        "${TOOLS_DIR}/install-runtime.sh" "custom" "${CUSTOM_RUNTIME_URL}" "${WORK_DIR}/.runtimes" || true
     fi
 fi
 
@@ -2240,7 +2264,7 @@ ensure_local_runtime() {
     if [ "${runner}" = "bun" ] && ! command -v bun >/dev/null 2>&1 && ! runtime_skipped bun; then
         log "Runner 'bun' selected but not found in PATH. Installing Bun locally..."
         local inst_script=""
-        [ -f "/usr/local/bin/install-runtime.sh" ] && inst_script="/usr/local/bin/install-runtime.sh"
+        [ -f "${TOOLS_DIR}/install-runtime.sh" ] && inst_script="${TOOLS_DIR}/install-runtime.sh"
         [ -z "${inst_script}" ] && [ -f "/install-runtime.sh" ] && inst_script="/install-runtime.sh"
         if [ -n "${inst_script}" ]; then
             bash "${inst_script}" "bun" "latest" "${WORK_DIR}/.runtimes" || true
@@ -2249,7 +2273,7 @@ ensure_local_runtime() {
     elif [ "${runner}" = "deno" ] && ! command -v deno >/dev/null 2>&1 && ! runtime_skipped deno; then
         log "Runner 'deno' selected but not found in PATH. Installing Deno locally..."
         local inst_script=""
-        [ -f "/usr/local/bin/install-runtime.sh" ] && inst_script="/usr/local/bin/install-runtime.sh"
+        [ -f "${TOOLS_DIR}/install-runtime.sh" ] && inst_script="${TOOLS_DIR}/install-runtime.sh"
         [ -z "${inst_script}" ] && [ -f "/install-runtime.sh" ] && inst_script="/install-runtime.sh"
         if [ -n "${inst_script}" ]; then
             bash "${inst_script}" "deno" "latest" "${WORK_DIR}/.runtimes" || true
@@ -2302,7 +2326,7 @@ ensure_local_runtime() {
     # A present binary is not enough: it must be the requested version. (Installers
     # in older images write no marker and cannot switch versions - leave those be.)
     if [ "${needed}" -eq 0 ] && [ -n "${RUNTIME_VERSION_RESOLVED:-}" ] && [ "${lang}" = "${DETECTED_LANG}" ] \
-            && ! runtime_skipped "${lang}" && grep -qs '/\.active/' /usr/local/bin/install-runtime.sh; then
+            && ! runtime_skipped "${lang}" && grep -qs '/\.active/' "${TOOLS_DIR}/install-runtime.sh"; then
         case "$(_runtime_canon "${lang}")" in
             node|bun|deno|python|go|rust|java|dotnet|zig|dart|swift|julia|nim|gleam|odin)
                 active_runtime_bin "${lang}" "${want}" >/dev/null || needed=1 ;;
@@ -2312,8 +2336,8 @@ ensure_local_runtime() {
     if [ "${needed}" -eq 1 ]; then
         log "Provisioning ${lang} ${want}..."
         local inst_script=""
-        if [ -f "/usr/local/bin/install-runtime.sh" ]; then
-            inst_script="/usr/local/bin/install-runtime.sh"
+        if [ -f "${TOOLS_DIR}/install-runtime.sh" ]; then
+            inst_script="${TOOLS_DIR}/install-runtime.sh"
         elif [ -f "/install-runtime.sh" ]; then
             inst_script="/install-runtime.sh"
         else
@@ -2372,7 +2396,7 @@ if [ -n "${EXTRA_RUNTIMES:-}" ] && [ "${EXTRA_RUNTIMES}" != "none" ] && [ "${EXT
         if [ "${ext_ver}" != "latest" ] || ! command -v "${ext}" >/dev/null 2>&1; then
             log "Installing companion runtime '${ext}' (version: ${ext_ver})..."
             (
-                if /usr/local/bin/install-runtime.sh "${ext}" "${ext_ver}" "${RUNTIME_BASE}" \
+                if "${TOOLS_DIR}/install-runtime.sh" "${ext}" "${ext_ver}" "${RUNTIME_BASE}" \
                         >>"${_CLOG}/runtime-install-${ext}.log" 2>&1; then
                     : >"${_CLOG}/.${ext}.install-ok"
                 else
@@ -2399,8 +2423,8 @@ if [ "${NODE_GYP_SUPPORT:-1}" = "1" ] && [ -f "package.json" ]; then
     if grep -qiE '("node-gyp"|"bindings"|"node-addon-api"|"canvas"|"sqlite3"|"bcrypt"|"sharp")' package.json 2>/dev/null; then
         if ! command -v python3 >/dev/null 2>&1 && ! runtime_skipped python; then
             log "Native C++/Python dependencies detected in package.json. Installing Python companion toolchain..."
-            if [ -f /usr/local/bin/install-runtime.sh ]; then
-                bash /usr/local/bin/install-runtime.sh "python" "latest" "${WORK_DIR}/.runtimes" >/dev/null 2>&1 || true
+            if [ -f "${TOOLS_DIR}/install-runtime.sh" ]; then
+                bash "${TOOLS_DIR}/install-runtime.sh" "python" "latest" "${WORK_DIR}/.runtimes" >/dev/null 2>&1 || true
                 build_isolated_environment
             fi
         fi

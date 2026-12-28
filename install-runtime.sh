@@ -217,9 +217,9 @@ fi
 #     preview/nightly/canary/dev
 #   * Concrete versions are verified against upstream feeds where available
 # -----------------------------------------------------------------------------
-RESOLVER_SCRIPT="/usr/local/bin/resolve-version.sh"
-[ -f "${RESOLVER_SCRIPT}" ] || RESOLVER_SCRIPT="/resolve-version.sh"
-[ -f "${RESOLVER_SCRIPT}" ] || RESOLVER_SCRIPT="$(dirname "$0")/resolve-version.sh"
+# The resolver next to this script first: self-updated copies come as a pair.
+RESOLVER_SCRIPT="$(dirname "$0")/resolve-version.sh"
+[ -f "${RESOLVER_SCRIPT}" ] || RESOLVER_SCRIPT="/usr/local/bin/resolve-version.sh"
 # "custom" takes a URL, not a version.
 if [ -f "${RESOLVER_SCRIPT}" ] && [ "${LANG_LOWER}" != "custom" ]; then
     log "Validating & resolving version request '${VERSION_REQ}' for '${LANG_LOWER}'..."
@@ -313,10 +313,13 @@ case "${LANG_LOWER}" in
 
     java)
         engine_arch_supported java amd64 arm64 armv7 ppc64le s390x riscv64 || exit 0
-        # Resolver emits "<major>" or "<major>-ea"
-        JV="${VERSION_REQ%-ea}"; JAVA_RELEASE_TYPE="ga"
-        [ "${JV}" = "${VERSION_REQ}" ] || JAVA_RELEASE_TYPE="ea"
-        install_archive "https://api.adoptium.net/v3/binary/latest/${JV}/${JAVA_RELEASE_TYPE}/linux/${ARCH_JAVA}/jdk/hotspot/normal/eclipse?project=jdk" \
+        # Resolver emits "<major>", "<major>-ea" or one exact build ("17.0.9+9", "8u392-b08")
+        case "${VERSION_REQ}" in
+            *-ea)     JAVA_REL="latest/${VERSION_REQ%-ea}/ea" ;;
+            *[!0-9]*) JAVA_REL="version/jdk-${VERSION_REQ/+/%2B}"; [[ "${VERSION_REQ}" == 8u* ]] && JAVA_REL="version/jdk${VERSION_REQ}" ;;
+            *)        JAVA_REL="latest/${VERSION_REQ}/ga" ;;
+        esac
+        install_archive "https://api.adoptium.net/v3/binary/${JAVA_REL}/linux/${ARCH_JAVA}/jdk/hotspot/normal/eclipse?project=jdk" \
             "${TARGET_BASE}/java-${VERSION_REQ}" bin/java "Adoptium OpenJDK ${VERSION_REQ}" || true
         ;;
 

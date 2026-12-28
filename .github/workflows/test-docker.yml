@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # version-test compares the egg version with its last change
 
       - name: Run ${{ matrix.suite }}
         run: bash tests/${{ matrix.suite }}.sh
@@ -47,6 +49,20 @@ jobs:
             -v "$PWD/tests/runtime-battery.sh:/usr/local/bin/runtime-battery.sh:ro" \
             prog-language-eggs:ci bash /usr/local/bin/runtime-battery.sh
 
+  requested-versions:
+    name: Install & run a requested version of every language
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build image
+        run: docker build -t prog-language-eggs:ci .
+
+      - name: Install and run
+        run: docker run --rm -v "$PWD/tests:/t:ro" prog-language-eggs:ci bash /t/requested-versions.sh
+
   launcher-e2e:
     name: Egg launcher end-to-end (${{ matrix.language }})
     runs-on: ubuntu-latest
@@ -59,6 +75,9 @@ jobs:
             main: index.js
           - language: python
             main: main.py
+          - language: go   # pre-release request + go.mod newer than the baked Go
+            main: main.go
+            version: 1.28rc1
 
     steps:
       - name: Checkout repository
@@ -75,6 +94,27 @@ jobs:
           const http = require("http");
           http.createServer((req, res) => { res.end("E2E_OK\n"); })
               .listen(Number(process.env.PORT || 3000), "0.0.0.0");
+          EOF
+          elif [ "${{ matrix.language }}" = "go" ]; then
+            printf 'module app\n\ngo 1.27.5\n' > app/go.mod
+            cat > app/main.go <<'EOF'
+          package main
+
+          import (
+              "fmt"
+              "net/http"
+              "os"
+              "runtime"
+          )
+
+          func main() {
+              http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+                  if runtime.Version() == "go1.28rc1" {
+                      fmt.Fprintln(w, "E2E_OK")
+                  }
+              })
+              panic(http.ListenAndServe("0.0.0.0:"+os.Getenv("PORT"), nil))
+          }
           EOF
           else
             cat > app/main.py <<'EOF'
@@ -102,6 +142,8 @@ jobs:
             -e LANGUAGE=${{ matrix.language }} \
             -e MAIN_FILE=${{ matrix.main }} \
             -e SERVER_PORT=3000 \
+            -e RUNTIME_VERSION=${{ matrix.version || 'latest' }} \
+            -e AUTO_UPDATE_EGG=0 \
             -v "$PWD/app:/home/container" \
             prog-language-eggs:ci
 
