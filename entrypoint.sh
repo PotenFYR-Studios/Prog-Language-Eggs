@@ -544,7 +544,7 @@ unset _key _cur _pval
 #
 # Behaviour:
 #   * URL ending in .json / the raw egg file  -> compared against
-#     /etc/potenfyr-egg-hash; on change the launcher scripts are refreshed from
+#     the launcher hash; on change the launcher is refreshed from
 #     the same repo branch (egg JSON metadata travels with the image).
 #   * URL pointing at a run.sh                -> replaces the launcher directly.
 # Failure of any step is non-fatal: the previously installed launcher runs.
@@ -594,8 +594,9 @@ if [ "${AUTO_UPDATE_EGG}" = "1" ] && [ -n "${EGG_UPDATE_URL}" ]; then
                 *.sh) _egg_probe="${EGG_UPDATE_URL}" ;;
                 *)    _egg_probe="${EGG_UPDATE_URL%/*}/run.sh" ;;
             esac
-            if curl -fsSL --retry 1 --max-time 15 "${_egg_probe}" -o "${_egg_tmp}" 2>/dev/null && [ -s "${_egg_tmp}" ] && grep -q "PotenFYR Studios" "${_egg_tmp}" 2>/dev/null; then
-                sed -i 's/$//' "${_egg_tmp}" 2>/dev/null || true
+            if curl -fsSL --retry 1 --max-time 15 "${_egg_probe}" -o "${_egg_tmp}" 2>/dev/null && [ -s "${_egg_tmp}" ] && grep -q "PotenFYR Studios" "${_egg_tmp}" 2>/dev/null \
+                    && sed -i 's/\r$//' "${_egg_tmp}" && head -n1 "${_egg_tmp}" | grep -q '^#!.*bash' && bash -n "${_egg_tmp}" 2>/dev/null; then
+                # (bash -n: a broken push or an HTML page must never become the launcher)
                 _egg_hash_new="$(sha256sum "${_egg_tmp}" 2>/dev/null | cut -d' ' -f1)"
                 _egg_hash_old="$(cat "${_egg_hashfile}" 2>/dev/null || sha256sum /usr/local/bin/run.sh 2>/dev/null | cut -d' ' -f1)"
                 if [ -n "${_egg_hash_new}" ] && [ "${_egg_hash_new}" != "${_egg_hash_old}" ]; then
@@ -611,7 +612,7 @@ if [ "${AUTO_UPDATE_EGG}" = "1" ] && [ -n "${EGG_UPDATE_URL}" ]; then
                     info "Egg is up to date."
                 fi
             else
-                warn "EGG_UPDATE_URL fetch failed (${_egg_probe}) - continuing with installed launcher."
+                warn "EGG_UPDATE_URL gave no usable launcher (${_egg_probe}) - continuing with the installed one."
             fi
             rm -f "${_egg_tmp}" 2>/dev/null || true
             unset _egg_tmp _egg_probe _egg_hash_new _egg_hash_old _egg_target _egg_hashfile _egg_lhash _egg_state

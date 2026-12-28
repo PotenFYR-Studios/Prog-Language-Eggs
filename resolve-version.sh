@@ -105,6 +105,7 @@ validate_request() {
     esac
     case "${LANG_NORM}" in
         rust) [[ "${REQ}" =~ ^(nightly|beta)-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && return 0 ;;
+        java) [[ "${REQ}" =~ ^1\.8\.0_[0-9]+(-b[0-9]+)?$ ]] && return 0 ;;
         odin) [[ "${REQ}" =~ ^dev-[0-9]{4}-[0-9]{2}[a-z]?$ ]] && return 0
               fail_invalid "Odin releases are dated, e.g. dev-2026-12 (or use latest)." ;;
     esac
@@ -269,18 +270,53 @@ resolve_rust() {
         latest|stable|current|default|lts)       echo "stable" ;;
         alpha|beta|rc|pre|preview)               echo "beta" ;;
         nightly|dev|tip|edge|canary|master)      echo "nightly" ;;
-        *)                                       echo "${REQ}" ;;   # rustup resolves x.y / x.y.z / dated
+        *)  # x.y, x.y.z or dated: the channel manifest exists exactly when the toolchain does
+            local file="channel-rust-${REQ}" code
+            [[ "${REQ}" =~ ^(nightly|beta)-([0-9].*)$ ]] && file="${BASH_REMATCH[2]}/channel-rust-${BASH_REMATCH[1]}"
+            code="$(curl -sIL --retry 2 --max-time 20 -o /dev/null -w '%{http_code}' "https://static.rust-lang.org/dist/${file}.toml.sha256" 2>>"${LOG_FILE}")"
+            case "${code}" in
+                200)     ;;
+                403|404) fail_unresolved "Rust has no such toolchain. Check the number or date, or use stable." ;;
+                *)       v_warn WARN "static.rust-lang.org unreachable - trying '${REQ}' without verifying it." ;;
+            esac
+            echo "${REQ}" ;;
     esac
+}
+
+# java_exact <request>: one Adoptium build ("17.0.9+9", "8u392-b08") for a full version.
+java_exact() {
+    local ver="$1" build="" upper arch out
+    if [[ "${ver}" =~ ^(8u|1\.8\.0_|8\.0\.)([0-9]+)(-b[0-9]+)?$ ]]; then
+        ver="8.0.${BASH_REMATCH[2]}"; build="${BASH_REMATCH[3]}"
+    elif [[ "${ver}" =~ ^([0-9.]+)(\+[0-9.]+)?$ ]]; then
+        ver="${BASH_REMATCH[1]}"; build="${BASH_REMATCH[2]}"
+        [[ "${ver}" == *.* ]] || ver="${ver}.0.0"
+    else
+        fail_unresolved "use a major (21), a full version (17.0.9), or 28-ea for early access."
+    fi
+    case "$(uname -m)" in x86_64|amd64) arch="x64" ;; arm64) arch="aarch64" ;; armv*) arch="arm" ;; *) arch="$(uname -m)" ;; esac
+    upper="${ver%.*}.$(( 10#${ver##*.} + 1 ))"
+    # The feed answers 404 when nothing matches; it was reachable a moment ago.
+    fetch_json "https://api.adoptium.net/v3/info/release_names?release_type=ga&image_type=jdk&os=linux&architecture=${arch}&vendor=eclipse&jvm_impl=hotspot&page_size=20&sort_order=DESC&version=%5B${ver},${upper})" "${RUN_SCRATCH}/names.json" \
+        || fail_unresolved "Adoptium has no such JDK build for ${arch}. Use the major version for the newest one."
+    out="$(jq -r '.releases[]? | sub("^jdk-?"; "")' "${RUN_SCRATCH}/names.json" 2>>"${LOG_FILE}" | tr -d '\r' \
+        | awk -v ver="${ver}" -v build="${build}" '
+            build != "" { if (substr($0, length($0) - length(build) + 1) == build) { print; exit } next }
+            index($0, ver "+") == 1 { best = $0 }
+            NR == 1 { first = $0 }
+            END { if (build == "") print (best != "") ? best : first }')"
+    [ -n "${out}" ] || fail_unresolved "Adoptium has no such JDK build."
+    echo "${out}"
 }
 
 resolve_java() {
     local rel="${RUN_SCRATCH}/java.json" major
-    # Legacy "1.8" naming; any patch/build suffix maps to the newest build of that major.
+    # Legacy "1.8" naming
     major="${REQ#1.}"; [[ "${REQ}" =~ ^1\.[5-8]([._]|$) ]] || major="${REQ}"
     [[ "${major}" =~ ^([0-9]+)-ea$ ]] && { echo "${major}"; return 0; }
     major="${major%%[!0-9]*}"
     if ! fetch_json "https://api.adoptium.net/v3/info/available_releases" "${rel}"; then
-        [ -n "${major}" ] && { v_warn WARN "Adoptium feed unreachable - trying JDK ${major} unverified."; echo "${major}"; return 0; }
+        [ -n "${major}" ] && [ ! -s "${CACHE_FILE}" ] && { v_warn WARN "Adoptium feed unreachable - trying JDK ${major} unverified."; echo "${major}"; return 0; }
         feed_down "Adoptium release feed unreachable"
     fi
     case "${REQ}" in
@@ -289,8 +325,7 @@ resolve_java() {
         [0-9]*)
             jq -e --argjson m "${major}" '.available_releases | index($m) != null' "${rel}" >/dev/null 2>>"${LOG_FILE}" \
                 || fail_unresolved "JDK ${major} is not published by Adoptium. Available: $(jq -r '.available_releases | join(", ")' "${rel}" 2>>"${LOG_FILE}" | tr -d '\r')"
-            [[ "${REQ}" =~ ^[0-9]+$ ]] || v_warn WARN "Java installs the newest build of a major release: '${REQ}' -> ${major}."
-            echo "${major}" ;;
+            if [[ "${REQ}" =~ ^(1\.)?[0-9]+$ ]]; then echo "${major}"; else java_exact "${REQ}"; fi ;;
         *)  jq -r '(.most_recent_feature_release + 1 | tostring) + "-ea"' "${rel}" ;;
     esac | tr -d '\r'
 }
@@ -298,7 +333,12 @@ resolve_java() {
 resolve_dotnet() { # always an exact SDK version
     local idx="${RUN_SCRATCH}/dotnet.json" q r="${REQ}"
     # 8.0.404 / 10.0.100-rc.1 are SDK versions; 8.0.11 is a runtime -> its channel
-    [[ "${r}" =~ ^[0-9]+\.[0-9]+\.([0-9]{3,}|[0-9]+-) ]] && { echo "${r}"; return 0; }
+    [[ "${r}" =~ ^[0-9]+\.[0-9]+\.([0-9]{3,}|[0-9]+-) ]] && {
+        fetch_json "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$(cut -d. -f1,2 <<<"${r}")/releases.json" "${idx}" || feed_down ".NET release feed has no answer for ${r}"
+        jq -e --arg v "${r}" 'any(.releases[] | (.sdks[]?, .sdk?) | .version?; . == $v)' "${idx}" >/dev/null 2>>"${LOG_FILE}" \
+            || fail_unresolved "there is no .NET SDK ${r}. Use its channel (${r%%.*}) for the newest one."
+        echo "${r}"; return 0
+    }
     fetch_json "https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json" "${idx}" || feed_down ".NET release feed unreachable"
     case "${r}" in
         latest|stable|default|lts) q='select(."release-type" == "lts" and ."support-phase" == "active")' ;;
@@ -335,6 +375,16 @@ resolve_dart() {
     jq -r '.version // empty' "${f}" 2>>"${LOG_FILE}" | tr -d '\r'
 }
 
+resolve_odin() {
+    [[ "${REQ}" == dev-* ]] || { echo "latest"; return 0; }
+    local tags
+    tags="$(GIT_TERMINAL_PROMPT=0 timeout 60 git -c credential.helper= ls-remote --tags --refs https://github.com/odin-lang/Odin "refs/tags/dev-*" 2>>"${LOG_FILE}")"
+    if [ -z "${tags}" ]; then v_warn WARN "GitHub unreachable - trying '${REQ}' without verifying it."
+    elif ! grep -q "refs/tags/${REQ}\$" <<<"${tags}"; then fail_unresolved "there is no such Odin release. Newest: $(sed 's#.*/##' <<<"${tags}" | sort | tail -n1)"
+    fi
+    echo "${REQ}"
+}
+
 resolve_swift() {
     local idx="${RUN_SCRATCH}/swift.json"
     fetch_json "https://www.swift.org/api/v1/install/releases.json" "${idx}" || feed_down "swift.org release feed unreachable"
@@ -362,7 +412,7 @@ case "${LANG_NORM}" in
     julia)   RESOLVED="$(resolve_tags JuliaLang/julia v)" || exit $? ;;
     nim)     RESOLVED="$(resolve_tags nim-lang/Nim v)" || exit $? ;;
     gleam)   RESOLVED="$(resolve_tags gleam-lang/gleam v)" || exit $? ;;
-    odin)    RESOLVED="${REQ}"; [[ "${REQ}" == dev-* ]] || RESOLVED="latest" ;;
+    odin)    RESOLVED="$(resolve_odin)" || exit $? ;;
     *)       RESOLVED="${REQ}" ;;   # image/system packages: the installer reports what it can honor
 esac
 

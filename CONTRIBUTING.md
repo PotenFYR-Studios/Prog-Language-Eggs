@@ -31,6 +31,9 @@ Any change to `egg-programming-multi.json` must preserve:
 - `meta.version: PTDL_v2` and `meta.update_url` pointing at the raw file on
   the default branch (this is what the launcher's `EGG_UPDATE_URL`
   self-update checks).
+- `exported_at` set to today on every change: FeatherPanel shows it as the egg
+  version (CI fails when it is forgotten). `uuid` never changes: panels use it
+  to recognise the egg.
 - Variable objects with all eight PTDL_v2 fields: `name`, `description`,
   `env_variable`, `default_value`, `user_viewable`, `user_editable`,
   `rules`, `field_type`.
