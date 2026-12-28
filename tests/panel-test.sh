@@ -96,7 +96,7 @@ docker rm -f prog-t1 >/dev/null 2>&1
 
 # ------------------------------------------------------- T5: CONSOLE-TEXT STOP
 echo "== T5: stop via console text (pipe stdin daemon) =="
-out=$( (sleep 14; echo stop) | docker run -i --rm \
+out=$( (sleep 14; echo stop) | timeout 120 docker run -i --rm \
     -e SERVER_PORT=25566 -e STARTER_TEMPLATE=nodejs -e AUTO_UPDATE_EGG=0 "$IMG" 2>&1 )
 echo "$out" | grep -q "Stop command 'stop' received via console" \
     && ok "watcher caught console stop text" || bad "watcher missed stop text"
@@ -144,7 +144,7 @@ docker rm -f prog-t5c >/dev/null 2>&1
 
 # --------------------------------------------------- T6: MULTI-PROCESS (pm2-ish)
 echo "== T6: multi-process container (detached daemon + workers) =="
-mp_out=$( (sleep 20; echo stop) | docker run -i --rm \
+mp_out=$( (sleep 20; echo stop) | timeout 120 docker run -i --rm \
     -e CUSTOM_COMMAND="nohup node -e 'require(\"http\").createServer((q,s)=>{s.end(1)}).listen(25590); console.log(\"DAEMON-UP\", process.pid)' >/dev/null 2>&1 & sleep 1; node -e 'require(\"http\").createServer((q,s)=>{s.end(2)}).listen(25591); console.log(\"MAIN-UP\", process.pid)'" \
     -e SERVER_PORT=25591 -e AUTO_UPDATE_EGG=0 "$IMG" 2>&1 )
 echo "$mp_out" | grep -q "DAEMON-UP" && ok "detached daemon booted alongside main app" || { bad "daemon never booted"; echo "$mp_out" | tail -20; }

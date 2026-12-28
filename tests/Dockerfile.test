@@ -12,7 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl wget git jq procps xz-utils unzip tar \
-        nodejs npm python3 \
+        nodejs npm python3 libatomic1 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 988 container 2>/dev/null || true \
     && useradd -d /home/container -m -u 988 -g 988 container 2>/dev/null || true \
