@@ -144,13 +144,14 @@ docker rm -f prog-t5c >/dev/null 2>&1
 
 # --------------------------------------------------- T6: MULTI-PROCESS (pm2-ish)
 echo "== T6: multi-process container (detached daemon + workers) =="
+# "( ... & )": the subshell exits, so the daemon really is re-parented to PID 1.
 mp_out=$( (sleep 20; echo stop) | timeout 120 docker run -i --rm \
-    -e CUSTOM_COMMAND="nohup node -e 'require(\"http\").createServer((q,s)=>{s.end(1)}).listen(25590); console.log(\"DAEMON-UP\", process.pid)' >/dev/null 2>&1 & sleep 1; node -e 'require(\"http\").createServer((q,s)=>{s.end(2)}).listen(25591); console.log(\"MAIN-UP\", process.pid)'" \
+    -e CUSTOM_COMMAND="(nohup node -e 'require(\"http\").createServer((q,s)=>{s.end(1)}).listen(25590); console.log(\"DAEMON-UP\", process.pid)' >/dev/null 2>&1 &) ; sleep 1; node -e 'require(\"http\").createServer((q,s)=>{s.end(2)}).listen(25591); console.log(\"MAIN-UP\", process.pid)'" \
     -e SERVER_PORT=25591 -e AUTO_UPDATE_EGG=0 "$IMG" 2>&1 )
 echo "$mp_out" | grep -q "DAEMON-UP" && ok "detached daemon booted alongside main app" || { bad "daemon never booted"; echo "$mp_out" | tail -20; }
 echo "$mp_out" | grep -q "MAIN-UP" && ok "main app booted" || bad "main app never booted"
 echo "$mp_out" | grep -q "stopped cleanly" && ok "clean stop with detached daemon present" || bad "stop not clean with daemon"
-echo "$mp_out" | grep -qE "Swept [0-9]+ stray process" && ok "stray daemon swept on stop" || { bad "no stray sweep log"; echo "$mp_out" | grep -iE "sweep|stray" | head -3; }
+echo "$mp_out" | grep -q "Swept 1 stray process" && ok "stray daemon swept on stop" || { bad "no stray sweep log"; echo "$mp_out" | grep -iE "sweep|stray" | head -3; }
 
 # ---------------------------------------------------------------- T7: CRASH
 echo "== T7: crash diagnostics + error journal =="
