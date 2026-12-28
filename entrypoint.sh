@@ -229,6 +229,9 @@ export WORK_DIR="${ACTIVE_WORK_DIR}"
 export POTENFYR_SCRATCH="${WORK_DIR}/.scratch"
 rm -rf "${POTENFYR_SCRATCH}" 2>/dev/null || true
 mkdir -p "${POTENFYR_SCRATCH}" 2>/dev/null || true
+# Compilers and package managers (go, cargo, pip...) must not use /tmp either:
+# panels mount it as a small tmpfs, so linking there dies with "no space left".
+[ -w "${POTENFYR_SCRATCH}" ] && export TMPDIR="${TMPDIR:-${POTENFYR_SCRATCH}}"
 export POTENFYR_SWEPT=1
 
 # -----------------------------------------------------------------------------

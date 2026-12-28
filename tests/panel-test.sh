@@ -165,6 +165,19 @@ echo "$crash_out" | grep -q "launcher-errors.log" && ok "error-journal pointer s
 docker run --rm -v "$VOL:/home/container" "$IMG" bash -c 'grep -q "crashed with exit code" /home/container/.logs/launcher-errors.log 2>/dev/null' \
     && ok "crash recorded in .logs/launcher-errors.log" || bad "crash not journalled"
 
+# ------------------------------------------------------- T7b: TINY /tmp
+# Panels mount /tmp as a small tmpfs; temp files must land on the server volume.
+echo "== T7b: temp files bigger than the panel's /tmp =="
+docker run --rm -v "$VOL:/home/container" "$IMG" bash -c 'cat > /home/container/bigtmp.js <<"JS"
+const fs = require("fs"), f = require("os").tmpdir() + "/big.bin";
+fs.writeFileSync(f, Buffer.alloc(8 << 20)); fs.unlinkSync(f); console.log("BIGTMP_OK");
+JS' >/dev/null 2>&1
+tmp_out=$(docker run --rm --tmpfs /tmp:size=1m -v "$VOL:/home/container" \
+    -e LANGUAGE=nodejs -e MAIN_FILE=bigtmp.js -e AUTO_INSTALL_DEPS=0 \
+    -e AUTO_UPDATE_EGG=0 -e SERVER_PORT=25567 "$IMG" 2>&1)
+echo "$tmp_out" | grep -q "^BIGTMP_OK" && ok "8MB temp file written with a 1MB /tmp" || { bad "temp files still use /tmp"; echo "$tmp_out" | tail -20; }
+docker run --rm -v "$VOL:/home/container" "$IMG" rm -f /home/container/bigtmp.js >/dev/null 2>&1
+
 # ------------------------------------------------------------- T8: GIT FAILURE
 # The test volume carries files from earlier tests, so the launcher uses the
 # fetch-over-existing-files sync path (no .git): assert BOTH sync paths' failure
