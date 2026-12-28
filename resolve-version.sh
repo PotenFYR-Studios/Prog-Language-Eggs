@@ -17,10 +17,14 @@
 #    resolve-version.sh python 3.12        -> 3.12.x               (feed lookup)
 #    resolve-version.sh go invalid!!       -> FAILS with valid examples
 #
-#  Supported request forms:
+#  Supported request forms (case-insensitive, "v"/"go"/"python"... prefix ok):
 #    Keywords : latest stable lts current default alpha beta rc pre preview
 #               nightly dev tip edge canary
-#    Versions : 22 | 22.1 | 22.1.4   (optionally "v"-prefixed: v22.1.4)
+#    Versions : 22 | 22.1 | 22.x | 22.1.4
+#    Pre-rel. : 1.28rc1 | 3.16.0a3 | 27.0.0-alpha.0.5.0 | 1.28rc (newest rc)
+#    Dated    : nightly-2026-01-31 (rust) | dev-2026-12a (odin)
+#  Keywords latest/stable/lts never select a pre-release while a stable exists.
+#  Every resolved value is itself a valid request (pins are re-resolved).
 #
 #  Output: exactly ONE line on stdout = resolved version/token.
 #          All diagnostics go to stderr AND $WORK_DIR/.logs/version-resolver.log
@@ -47,64 +51,81 @@ LOG_FILE="${LOG_DIR}/version-resolver.log"
 
 _vlog() { printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" >>"${LOG_FILE}" 2>/dev/null || true; }
 v_info() { printf "%b %s\n" "${C_BLUE}${C_BOLD}[PotenFYR][ver]${C_RESET}" "$2" >&2; _vlog "$1" "$2"; }
-v_warn() { printf "%b %s\n" "${C_YELLOW}${C_BOLD}[PotenFYR][ver][!]${C_RESET}" "$2" >&2; _vlog "WARN" "$2"; }
+v_warn() { printf "%b %s\n" "${C_YELLOW}${C_BOLD}[PotenFYR][ver][!]${C_RESET}" "$2" >&2; _vlog "$1" "$2"; }
 
 LANG_IN="${1:-}"
-REQ="${2:-}"
+REQ_RAW="${2:-}"
 
 fail_invalid() { # fail_invalid <detail>
     printf "\n" >&2
-    printf "${C_RED}${C_BOLD}[PotenFYR][ver][X] Invalid version request: '%s'${C_RESET}\n" "${REQ}" >&2
+    printf "${C_RED}${C_BOLD}[PotenFYR][ver][X] Invalid version request: '%s'${C_RESET}\n" "${REQ_RAW}" >&2
     printf "${C_RED}  %s${C_RESET}\n" "$1" >&2
     printf "${C_YELLOW}  Accepted forms:${C_RESET}\n" >&2
-    printf "${C_YELLOW}    keywords : latest, stable, lts, alpha, beta, rc, preview, nightly${C_RESET}\n" >&2
-    printf "${C_YELLOW}    versions : 22 | 22.1 | 22.1.4 | v22.1.4${C_RESET}\n" >&2
-    printf "${C_DIM}  Log: ${LOG_FILE}${C_RESET}\n" >&2
-    _vlog "FAIL" "invalid request '${REQ}' for ${LANG_IN}: $1"
+    printf "${C_YELLOW}    keywords    : latest, stable, lts, alpha, beta, rc, preview, nightly${C_RESET}\n" >&2
+    printf "${C_YELLOW}    versions    : 22 | 22.1 | 22.x | 22.1.4 | v22.1.4${C_RESET}\n" >&2
+    printf "${C_YELLOW}    pre-release : 1.28rc1 | 3.16.0a3 | 2.0.0-beta.1${C_RESET}\n" >&2
+    printf "${C_DIM}  Log: %s${C_RESET}\n" "${LOG_FILE}" >&2
+    _vlog "FAIL" "invalid request '${REQ_RAW}' for ${LANG_IN}: $1"
     exit 64
 }
 
 fail_unresolved() {
     printf "\n" >&2
-    printf "${C_RED}${C_BOLD}[PotenFYR][ver][X] Could not resolve '${REQ}' for ${LANG_IN}: %s${C_RESET}\n" "$1" >&2
-    printf "${C_DIM}  Upstream feed may be down or the series retired. Check ${LOG_FILE}${C_RESET}\n" >&2
+    printf "${C_RED}${C_BOLD}[PotenFYR][ver][X] Could not resolve '%s' for %s: %s${C_RESET}\n" "${REQ}" "${LANG_IN}" "$1" >&2
+    printf "${C_DIM}  Upstream feed may be down or the series retired. Check %s${C_RESET}\n" "${LOG_FILE}" >&2
     _vlog "FAIL" "unresolved '${REQ}' for ${LANG_IN}: $1"
     exit 65
 }
 
 [ -z "${LANG_IN}" ] && { printf "usage: resolve-version.sh <language> <request>\n" >&2; exit 64; }
-[ -z "${REQ}" ] && REQ="latest"
 
-_vlog "INFO" "resolve start: language=${LANG_IN} request='${REQ}' arch=$(uname -m)"
-
-# --- Security-first validation: strict allowlist before anything else --------
-validate_request() {
-    local r="${REQ#v}"
-    case "${r}" in
-        latest|stable|lts|current|default|alpha|beta|rc|pre|preview|nightly|dev|tip|edge|canary|master)
-            return 0 ;;
-        *)
-            if [[ "${r}" =~ ^[0-9]+(\.[0-9]+){0,2}(-[A-Za-z0-9.+]+)?$ ]]; then return 0; fi
-            fail_invalid "not a keyword and not a numeric version (x | x.y | x.y.z)."
-            ;;
+norm_lang() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]._-')" in
+        node|nodejs|javascript|js|ts|typescript|tsx|tsnode) echo "nodejs" ;;
+        py|python|python3)                      echo "python" ;;
+        go|golang)                              echo "go" ;;
+        rs|rust|rustc|cargo)                    echo "rust" ;;
+        java|jdk|openjdk|temurin)               echo "java" ;;
+        dotnet|net|csharp|fsharp|vb)            echo "dotnet" ;;
+        *)                                      printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]' ;;
     esac
 }
+LANG_NORM="$(norm_lang "${LANG_IN}")"
+
+# --- Normalize, then validate against a strict allowlist ----------------------
+# "Go1.28RC1", "v22.1", "python-3.12", "20.x" -> 1.28rc1, 22.1, 3.12, 20
+REQ="$(printf '%s' "${REQ_RAW}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' \
+    | sed -E -e 's/^(nodejs|node|python|py|golang|go|rust|java|jdk|openjdk|temurin|dotnet|net|bun|deno|zig|dart|swift|julia|nim|gleam|php|ruby)[-_@]?v?([0-9])/\2/' \
+             -e 's/^v([0-9])/\1/' -e 's/^([0-9][0-9.]*)(\.[x*])+$/\1/')"
+case "${REQ}" in ""|auto|none|newest) REQ="latest" ;; esac
+
+validate_request() {
+    case "${REQ}" in
+        latest|stable|lts|current|default|alpha|beta|rc|pre|preview|nightly|dev|tip|edge|canary|master) return 0 ;;
+    esac
+    case "${LANG_NORM}" in
+        rust) [[ "${REQ}" =~ ^(nightly|beta)-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && return 0 ;;
+        odin) [[ "${REQ}" =~ ^dev-[0-9]{4}-[0-9]{2}[a-z]?$ ]] && return 0
+              fail_invalid "Odin releases are dated, e.g. dev-2026-12 (or use latest)." ;;
+    esac
+    [[ "${REQ}" =~ ^[0-9]+(\.[0-9]+){0,3}([-+][a-z0-9.+-]+|\.?[a-z][a-z0-9.+-]*)?$ ]] && return 0
+    fail_invalid "not a keyword and not a version number."
+}
 validate_request
+_vlog "INFO" "resolve start: language=${LANG_IN} request='${REQ_RAW}' (normalized '${REQ}') arch=$(uname -m)"
 
 # --- TTL result cache: identical requests within the TTL skip live feeds ------
-CACHE_ROOT="${WORK_DIR:-${PWD}}/.cache/version-resolver"
+# ".v2": older caches can hold pre-releases that were stored for "latest".
+CACHE_ROOT="${WORK_DIR:-${PWD}}/.cache/version-resolver.v2"
 CACHE_TTL="${RESOLVER_CACHE_TTL:-21600}"   # 6h default; 0 disables caching
-_cache_key() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
-CACHE_FILE="${CACHE_ROOT}/$( _cache_key "${LANG_NORM:-${LANG_IN}}__${REQ}" )"
+CACHE_FILE="${CACHE_ROOT}/$(printf '%s' "${LANG_NORM}__${REQ}" | tr -c 'a-z0-9._-' '_')"
 cache_lookup() {
     [ "${CACHE_TTL}" -gt 0 ] 2>/dev/null || return 1
-    [ -f "${CACHE_FILE}" ] || return 1
-    local age now mtime
-    now=$(date +%s); mtime=$(stat -c %Y "${CACHE_FILE}" 2>/dev/null || echo 0)
-    age=$(( now - mtime ))
+    [ -s "${CACHE_FILE}" ] || return 1
+    local age v
+    age=$(( $(date +%s) - $(stat -c %Y "${CACHE_FILE}" 2>/dev/null || echo 0) ))
     [ "${age}" -lt "${CACHE_TTL}" ] || return 1
-    local v; v=$(cat "${CACHE_FILE}" 2>/dev/null)
-    [ -n "${v}" ] || return 1
+    v=$(cat "${CACHE_FILE}" 2>/dev/null)
     v_info "RESOLVE" "${LANG_IN}: '${REQ}' -> ${v} (cached, ${age}s old)"
     printf '%s\n' "${v}"
     exit 0
@@ -114,10 +135,6 @@ cache_store() {
     mkdir -p "${CACHE_ROOT}" 2>/dev/null || true
     printf '%s\n' "$1" > "${CACHE_FILE}" 2>/dev/null || true
 }
-# NOTE: LANG_NORM is defined later in the dispatch section; cache uses it there.
-
-is_kw() { case "$1" in latest|stable|lts|current|default) return 0 ;; *) return 1 ;; esac; }
-is_pre() { case "$1" in alpha|beta|rc|pre|preview) return 0 ;; *) return 1 ;; esac; }
 
 # --- Feed helpers -------------------------------------------------------------
 fetch_json() { # fetch_json <url> <dest>
@@ -125,357 +142,231 @@ fetch_json() { # fetch_json <url> <dest>
         -A "ProgLanguageEggs/1.0 (PotenFYR; version-resolver)" -o "$2" "$1" 2>>"${LOG_FILE}"
 }
 
-norm_lang() {
-    case "$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]._-')" in
-        node|nodejs|javascript|js|ts|typescript|tsx|tsnode) echo "nodejs" ;;
-        bun)      echo "bun" ;;
-        deno)     echo "deno" ;;
-        py|python|python3) echo "python" ;;
-        go|golang|golanggo) echo "go" ;;
-        rs|rust|rustc|cargo) echo "rust" ;;
-        java|jdk|openjdk|temurin) echo "java" ;;
-        dotnet|net|csharp|fsharp|vb) echo "dotnet" ;;
-        zig)      echo "zig" ;;
-        dart)     echo "dart" ;;
-        *)        echo "$1" ;;   # passthrough families (validated, pinned channels)
-    esac
+# Tags over the git protocol: complete history, and none of the GitHub REST
+# API's 60 requests/hour/IP limit that shared hosting nodes exhaust.
+git_tags() { # git_tags <owner/repo> <tag-prefix>
+    GIT_TERMINAL_PROMPT=0 timeout 60 git -c credential.helper= ls-remote --tags --refs "https://github.com/$1" 2>>"${LOG_FILE}" \
+        | sed -nE "s#.*refs/tags/$2([0-9]+\.[0-9].*)\$#\1#p"
 }
 
-strip_v() { echo "${1#v}"; }
-strip_bun() { echo "$1" | sed -E 's/^bun-v?//'; }
+is_exact() { [[ "${REQ}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || [[ "${REQ}" =~ ^[0-9.]+[-.]?[a-z]+[.]?[0-9] ]]; }
 
-# =============================================================================
-# Per-language resolvers (live feeds only)
-# =============================================================================
-
-resolve_nodejs() {
-    local idx="${RUN_SCRATCH}/potenfyr-node-index.json"
-    if [ "${REQ}" = "nightly" ] || [ "${REQ}" = "dev" ]; then
-        fetch_json "https://nodejs.org/download/nightly/index.json" "${idx}" || fail_unresolved "nightly feed unreachable"
-        jq_get() { jq -r "$1 // empty" "${idx}" 2>>"${LOG_FILE}" || true; }
-        local v; v=$(jq_get '[.[0].version]')
-        [ -z "${v}" ] && fail_unresolved "nightly feed returned no versions"
-        echo "${v}"; return 0
+# feed_down <reason>: an outage must not take a pinned server down. Reuse the
+# last known answer, or hand an exact version to the installer unverified.
+feed_down() {
+    if [ -s "${CACHE_FILE}" ]; then
+        v_warn WARN "$1 - using the last known answer."
+        cat "${CACHE_FILE}"; exit 0
+    elif is_exact; then
+        v_warn WARN "$1 - trying '${REQ}' without verifying it."
+        printf '%s\n' "${REQ}"; exit 0
     fi
-    fetch_json "https://nodejs.org/dist/index.json" "${idx}" || fail_unresolved "nodejs.org dist feed unreachable"
-    local q
+    fail_unresolved "$1"
+}
+
+# pick_version: versions on stdin (one per line, any order) -> best match for REQ.
+# Shared by every language so keywords, series and pre-releases behave the same.
+# Sort key: x.y.z padded, "~" before a pre-release tag (sort -V puts ~ first),
+# separators dropped and alpha/beta shortened: 1.28rc1 == 1.28.0-rc.1.
+pick_version() {
+    local out
+    out="$(tr -d '\r' | awk -v OFS='\t' "${AWK_CANON}"'/^[0-9]+\.[0-9]/ { print canon($0), $0 }' \
+        | sort -t"$(printf '\t')" -k1,1Vr \
+        | awk -F'\t' -v req="${REQ}" "${AWK_CANON}"'
+            BEGIN {
+                if (req ~ /^[0-9]/) {
+                    mode = "num"; rc = canon(req); sfx = (rc ~ /~/)
+                    np = split(req, parts, "."); exact = (sfx || np >= 3)
+                    rnum = rc; sub(/~.*/, "", rnum)
+                    open = (sfx && req !~ /[0-9]$/)
+                    anypre = (req ~ /(dev|pre|preview|nightly)$/)
+                } else if (req ~ /^(latest|stable|lts|current|default)$/) mode = "stable"
+                else { mode = "pre"; kind = (req == "alpha") ? "a" : (req == "beta") ? "b" : (req == "rc") ? "rc" : "" }
+            }
+            {
+                ver = $2; pre = ($1 ~ /~/); num = $1; sub(/~.*/, "", num); tag = $1; sub(/^[^~]*~?/, "", tag)
+                if (mode == "stable") { if (!pre) { best = ver; exit } if (fallback == "") fallback = ver }
+                else if (mode == "pre") {
+                    if (!pre) { fallback = (fallback == "") ? ver : fallback; exit }
+                    if (fallback == "") fallback = ver
+                    if (best == "" && index(tag, kind) == 1) best = ver
+                }
+                else if (exact) {
+                    if (ver == req) { best = ver; exit }
+                    if (fallback == "" && ($1 == rc || (open && (index($1, rc) == 1 || (anypre && pre && num == rnum))))) fallback = ver
+                }
+                else if (index(num ".", req ".") == 1) {
+                    if (!pre) { best = ver; exit }
+                    if (fallback == "") fallback = ver
+                }
+            }
+            END { print (best != "") ? best : fallback }')"
+    [ -n "${out}" ] || fail_unresolved "no ${LANG_NORM} release matches it. Check the number, or use latest / lts."
     case "${REQ}" in
-        latest)  q='.[0].version' ;;
-        stable)  q='[.[] | select(.lts != false)][0].version' ;;       # newest LTS = "stable" choice
-        lts)     q='[.[] | select(.lts != false)][0].version' ;;
-        current) q='.[0].version' ;;
-        *)
-            local r="${REQ#v}"
-            if [[ "${r}" =~ ^[0-9]+$ ]]; then
-                q="[.[] | select(.version | startswith(\"v${r}.\"))][0].version"
-            elif [[ "${r}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-                q="[.[] | select(.version | startswith(\"v${r}.\"))][0].version"
-            else
-                q="[.[] | select(.version == \"v${r}\")][0].version"
-            fi
-            ;;
+        *[a-z]*)
+            case "${REQ}" in alpha|beta|rc|pre|preview|nightly|dev|tip|edge|canary)
+                [[ "${out}" =~ [a-z] ]] || v_warn WARN "No ${LANG_NORM} pre-release newer than ${out} exists right now; using stable." ;;
+            esac ;;
+        *)  [[ "${out}" =~ [a-z] ]] && v_warn WARN "${LANG_NORM} ${REQ} has no stable release yet; using pre-release ${out}." ;;
     esac
-    local v
-    v=$(jq -r "${q} // empty" "${idx}" 2>>"${LOG_FILE}")
-    [ -z "${v}" ] && fail_unresolved "no Node.js release matches '${REQ}'. Try: 18, 20, 20.11, 22, latest, lts"
-    echo "${v}"
+    printf '%s\n' "${out}"
+}
+AWK_CANON='
+function canon(v,   num, tag, n, p) {
+    match(v, /^[0-9]+(\.[0-9]+)*/)
+    num = substr(v, 1, RLENGTH); tag = tolower(substr(v, RLENGTH + 1))
+    for (n = split(num, p, "."); n < 3; n++) num = num ".0"
+    gsub(/[^a-z0-9]/, "", tag); sub(/^alpha/, "a", tag); sub(/^beta/, "b", tag)
+    return (tag == "") ? num : num "~" tag
+}
+'
+
+# =============================================================================
+# Per-language feeds
+# =============================================================================
+resolve_nodejs() {
+    local idx="${RUN_SCRATCH}/node.json" base="dist" lts="false" file
+    case "${REQ}" in
+        nightly|dev|tip|edge|canary|*nightly*) base="download/nightly" ;;
+        stable|lts) lts="true" ;;
+    esac
+    # Only releases that ship a Linux build for this CPU
+    case "$(uname -m)" in
+        x86_64|amd64) file="linux-x64" ;; aarch64|arm64) file="linux-arm64" ;; armv*|armhf) file="linux-armv7l" ;;
+        *) file="linux-$(uname -m)" ;;
+    esac
+    fetch_json "https://nodejs.org/${base}/index.json" "${idx}" || feed_down "nodejs.org ${base} feed unreachable"
+    if [ "${base}" = "download/nightly" ] && [[ "${REQ}" != [0-9]* ]]; then
+        # Newest first in the feed; the commit hash after the date breaks sorting.
+        jq -r --arg f "${file}" '[.[] | select(.files | index($f))][0].version // empty | ltrimstr("v")' "${idx}" 2>>"${LOG_FILE}" | tr -d '\r'
+        return
+    fi
+    jq -r --arg f "${file}" --argjson lts "${lts}" \
+        '.[] | select((.files | index($f)) and (($lts | not) or .lts != false)) | .version | ltrimstr("v")' "${idx}" 2>>"${LOG_FILE}" \
+        | pick_version
+}
+
+resolve_tags() { # resolve_tags <owner/repo> <tag-prefix>
+    local list="${RUN_SCRATCH}/tags"
+    git_tags "$1" "$2" > "${list}"
+    [ -s "${list}" ] || feed_down "GitHub tags of $1 unreachable"
+    pick_version < "${list}"
 }
 
 resolve_bun() {
-    local rel="${RUN_SCRATCH}/potenfyr-bun-rel.json"
-    if fetch_json "https://api.github.com/repos/oven-sh/bun/releases/latest" "${rel}"; then
-        local tag
-        tag=$(jq -r '.tag_name // empty' "${rel}" 2>>"${LOG_FILE}")
-        case "${REQ}" in
-            latest|stable|current|default|lts) [ -n "${tag}" ] && { echo "$(strip_bun "${tag}")"; return 0; } ;;
-        esac
-    fi
-    if is_pre "${REQ}" || [ "${REQ}" = "nightly" ] || [ "${REQ}" = "canary" ]; then
-        # Canary/pre-release line (best effort)
-        local list="${RUN_SCRATCH}/potenfyr-bun-list.json"
-        fetch_json "https://api.github.com/repos/oven-sh/bun/releases?per_page=30" "${list}" || true
-        local tag
-        tag=$(jq -r '[.[] | select(.prerelease == true)][0].tag_name // empty' "${list}" 2>>"${LOG_FILE}")
-        [ -z "${tag}" ] && tag=$(jq -r '[.[] | select(.tag_name | test("canary"))][0].tag_name // empty' "${list}" 2>>"${LOG_FILE}")
-        if [ -n "${tag}" ]; then v_info "RESOLVE" "Bun pre-release channel selected: ${tag}"; echo "$(strip_bun "${tag}")"; return 0; fi
-        v_info "WARN" "No Bun pre-release available; falling back to latest stable."
-        tag=$(jq -r '.tag_name // empty' "${rel}" 2>>"${LOG_FILE}")
-        [ -n "${tag}" ] && { echo "$(strip_bun "${tag}")"; return 0; }
-        fail_unresolved "GitHub releases feed unavailable"
-    fi
-    # Numeric requests pass through (installer verifies existence against feed)
-    echo "${REQ#v}"
-}
-
-resolve_deno() {
-    local list="${RUN_SCRATCH}/potenfyr-deno-list.json"
-    fetch_json "https://api.github.com/repos/denoland/deno/releases?per_page=40" "${list}" || fail_unresolved "Deno GitHub feed unreachable"
-    case "${REQ}" in
-        latest|stable|current|default|lts)
-            jq -r '[.[] | select(.prerelease == false)][0].tag_name // empty' "${list}" 2>>"${LOG_FILE}" | sed 's/^v//'
-            return 0 ;;
-        alpha|beta|rc|pre|preview|nightly|canary|edge|dev)
-            local t
-            t=$(jq -r '[.[] | select(.prerelease == true)][0].tag_name // empty' "${list}" 2>>"${LOG_FILE}")
-            if [ -n "${t}" ]; then echo "${t#v}"; return 0; fi
-            v_info "WARN" "No Deno pre-release published right now; using latest stable."
-            jq -r '[.[] | select(.prerelease == false)][0].tag_name // empty' "${list}" 2>>"${LOG_FILE}" | sed 's/^v//'
-            return 0 ;;
-    esac
-    local r="${REQ#v}"
-    [[ "${r}" =~ ^[0-9]+(\.[0-9]+)*$ ]] || fail_unresolved "unmatched Deno request"
-    local hit
-    hit=$(jq -r --arg p "v${r}" '[.[].tag_name | select(startswith($p))][0] // empty' "${list}" 2>>"${LOG_FILE}")
-    [ -z "${hit}" ] && fail_unresolved "no Deno tag matches '${REQ}'"
-    echo "${hit#v}"
-}
-
-resolve_python() {
-    local eol="${RUN_SCRATCH}/potenfyr-python-eol.json"
-    fetch_json "https://endoflife.date/api/python.json" "${eol}" || fail_unresolved "endoflife.date python feed unreachable"
-    case "${REQ}" in
-        latest|stable|current|default)
-            jq -r '.[0].latest // empty' "${eol}" 2>>"${LOG_FILE}" ;;
-        lts)
-            v_info "INFO" "Python has no formal LTS brand; selecting newest mature 3.x."
-            jq -r '.[0].latest // empty' "${eol}" 2>>"${LOG_FILE}" ;;
-        alpha|beta|rc|pre|preview|nightly|dev)
-            v_info "WARN" "Pre-release Python builds are not curated here; selecting newest stable."
-            jq -r '.[0].latest // empty' "${eol}" 2>>"${LOG_FILE}" ;;
-        *)
-            local r="${REQ#v}"
-            if [[ "${r}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-                jq -r --arg c "${r}" '.[] | select(.cycle == $c) | .latest // empty' "${eol}" 2>>"${LOG_FILE}"
-            elif [[ "${r}" =~ ^[0-9]+$ ]]; then
-                jq -r --arg c "${r}" '[.[] | select(.cycle | startswith($c + "."))][0].latest // empty' "${eol}" 2>>"${LOG_FILE}"
-            else
-                jq -r --arg v "${r}" '.[].latest | select(. == $v) // empty' "${eol}" 2>>"${LOG_FILE}"
-            fi
-            ;;
-    esac
+    case "${REQ}" in nightly|canary|dev|edge|tip) echo "canary"; return 0 ;; esac
+    resolve_tags oven-sh/bun bun-v
 }
 
 resolve_go() {
-    local idx="${RUN_SCRATCH}/potenfyr-go-index.json"
-    fetch_json "https://go.dev/dl/?mode=json&include=all" "${idx}" || fail_unresolved "go.dev download feed unreachable"
-    case "${REQ}" in
-        latest|stable|current|default|lts)
-            jq -r '.[0].version // empty' "${idx}" 2>>"${LOG_FILE}" | sed 's/^go//' ;;
-        alpha|beta|rc|pre|preview)
-            local t
-            t=$(jq -r '[.[].version | select(test("beta|rc|alpha"))][0] // empty' "${idx}" 2>>"${LOG_FILE}")
-            if [ -n "${t}" ]; then v_info "INFO" "Go pre-release selected: ${t}"; echo "${t#go}"; return 0; fi
-            v_info "WARN" "No Go pre-release available; using latest stable."
-            jq -r '.[0].version // empty' "${idx}" 2>>"${LOG_FILE}" | sed 's/^go//' ;;
-        nightly|dev|tip)
-            v_info "WARN" "Go nightly requires 'gotip' source builds; selecting latest stable."
-            jq -r '.[0].version // empty' "${idx}" 2>>"${LOG_FILE}" | sed 's/^go//' ;;
-        *)
-            local r="${REQ#v}"
-            local hit
-            hit=$(jq -r --arg p "go${r}" '[.[].version | select(startswith($p))][0] // empty' "${idx}" 2>>"${LOG_FILE}")
-            [ -z "${hit}" ] && fail_unresolved "no Go release matches '${REQ}' (try 1.21, 1.22, latest)"
-            echo "${hit#go}" ;;
-    esac
+    local idx="${RUN_SCRATCH}/go.json"
+    fetch_json "https://go.dev/dl/?mode=json&include=all" "${idx}" || feed_down "go.dev download feed unreachable"
+    jq -r '.[].version | ltrimstr("go")' "${idx}" 2>>"${LOG_FILE}" | pick_version
 }
 
 resolve_rust() {
     case "${REQ}" in
-        latest|stable|current|default|lts) echo "stable" ;;
-        alpha|beta|rc|pre|preview)         echo "beta" ;;
-        nightly|dev|tip|edge|canary)       echo "nightly" ;;
-        *)                                 echo "${REQ#v}" ;;   # x.y.z concrete -> rustup resolves
+        latest|stable|current|default|lts)       echo "stable" ;;
+        alpha|beta|rc|pre|preview)               echo "beta" ;;
+        nightly|dev|tip|edge|canary|master)      echo "nightly" ;;
+        *)                                       echo "${REQ}" ;;   # rustup resolves x.y / x.y.z / dated
     esac
 }
 
 resolve_java() {
-    local rel="${RUN_SCRATCH}/potenfyr-java-rel.json"
-    fetch_json "https://api.adoptium.net/v3/info/available_releases" "${rel}" || fail_unresolved "Adoptium release feed unreachable"
-    local newest_lts newest_feature tip
-    newest_lts=$(jq -r '.most_recent_lts // empty' "${rel}" 2>>"${LOG_FILE}")
-    newest_feature=$(jq -r '.most_recent_feature_release // empty' "${rel}" 2>>"${LOG_FILE}")
-    tip=$(jq -r '.tip_version // empty' "${rel}" 2>>"${LOG_FILE}")
-    [ -z "${newest_lts}" ] && fail_unresolved "Adoptium feed returned no data"
+    local rel="${RUN_SCRATCH}/java.json" major
+    # Legacy "1.8" naming; any patch/build suffix maps to the newest build of that major.
+    major="${REQ#1.}"; [[ "${REQ}" =~ ^1\.[5-8]([._]|$) ]] || major="${REQ}"
+    [[ "${major}" =~ ^([0-9]+)-ea$ ]] && { echo "${major}"; return 0; }
+    major="${major%%[!0-9]*}"
+    if ! fetch_json "https://api.adoptium.net/v3/info/available_releases" "${rel}"; then
+        [ -n "${major}" ] && { v_warn WARN "Adoptium feed unreachable - trying JDK ${major} unverified."; echo "${major}"; return 0; }
+        feed_down "Adoptium release feed unreachable"
+    fi
     case "${REQ}" in
-        latest|current|default)  echo "${newest_feature:-${newest_lts}}" ;;
-        stable|lts)              echo "${newest_lts}" ;;
-        alpha|beta|rc|pre|preview|nightly|dev|ea|tip)
-            v_info "INFO" "Java early-access channel -> feature version ${tip} (ea builds)."
-            echo "${tip}-ea" ;;
-        *)
-            local r="${REQ#v}"
-            [[ "${r}" =~ ^[0-9]+ ]] || fail_unresolved "bad Java request '${REQ}'"
-            local major="${r%%.*}"
-            local known
-            # available_releases is a JSON array of NUMBERS -> use --argjson
-            if ! jq -e --argjson m "${major}" '.available_releases | index($m) != null' "${rel}" >/dev/null 2>>"${LOG_FILE}"; then
-                fail_unresolved "JDK ${major} is not published by Adoptium. Available: $(jq -r '.available_releases | join(", ")' "${rel}" 2>>"${LOG_FILE}")"
-            fi
+        latest|current|default)  jq -r '.most_recent_feature_release // empty' "${rel}" ;;
+        stable|lts)              jq -r '.most_recent_lts // empty' "${rel}" ;;
+        [0-9]*)
+            jq -e --argjson m "${major}" '.available_releases | index($m) != null' "${rel}" >/dev/null 2>>"${LOG_FILE}" \
+                || fail_unresolved "JDK ${major} is not published by Adoptium. Available: $(jq -r '.available_releases | join(", ")' "${rel}" 2>>"${LOG_FILE}" | tr -d '\r')"
+            [[ "${REQ}" =~ ^[0-9]+$ ]] || v_warn WARN "Java installs the newest build of a major release: '${REQ}' -> ${major}."
             echo "${major}" ;;
-    esac
+        *)  jq -r '(.most_recent_feature_release + 1 | tostring) + "-ea"' "${rel}" ;;
+    esac | tr -d '\r'
 }
 
-resolve_dotnet() {
-    case "${REQ}" in
-        latest|stable|current|default) echo "LTS" ;;
-        lts)                           echo "LTS" ;;
-        alpha|beta|rc|pre|preview)     echo "STS:preview" ;;
-        nightly|dev|tip|edge)          echo "STS:daily" ;;
-        *)
-            local r="${REQ#v}"
-            [[ "${r}" =~ ^[0-9]+(\.[0-9]+){0,1}$ ]] || fail_unresolved ".NET channels look like 8, 8.0 / 9.0"
-            [[ "${r}" =~ ^[0-9]+$ ]] && r="${r}.0"
-            echo "${r}"
-            ;;
+resolve_dotnet() { # always an exact SDK version
+    local idx="${RUN_SCRATCH}/dotnet.json" q r="${REQ}"
+    # 8.0.404 / 10.0.100-rc.1 are SDK versions; 8.0.11 is a runtime -> its channel
+    [[ "${r}" =~ ^[0-9]+\.[0-9]+\.([0-9]{3,}|[0-9]+-) ]] && { echo "${r}"; return 0; }
+    fetch_json "https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json" "${idx}" || feed_down ".NET release feed unreachable"
+    case "${r}" in
+        latest|stable|default|lts) q='select(."release-type" == "lts" and ."support-phase" == "active")' ;;
+        current)                   q='select(."support-phase" == "active")' ;;
+        [0-9]*)
+            [[ "${r}" =~ ^([0-9]+)(\.([0-9]+))? ]]
+            q="select(.\"channel-version\" == \"${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}\")" ;;
+        *)  q='select(."support-phase" == "preview" or ."support-phase" == "go-live" or ."support-phase" == "active")' ;;
     esac
+    jq -r "[.\"releases-index\"[] | ${q} | .\"latest-sdk\"][0] // empty" "${idx}" 2>>"${LOG_FILE}" | tr -d '\r'
 }
 
 resolve_zig() {
-    local idx="${RUN_SCRATCH}/potenfyr-zig-index.json"
-    fetch_json "https://ziglang.org/download/index.json" "${idx}" || fail_unresolved "ziglang.org index unreachable"
-    case "${REQ}" in
-        nightly|dev|tip|edge|master) echo "master"; return 0 ;;
-        latest|stable|current|default|lts)
-            jq -r 'keys[] | select(. != "master")' "${idx}" 2>>"${LOG_FILE}" | sort -V | tail -n1 ;;
-        alpha|beta|rc|pre|preview)
-            jq -r 'keys[] | select(. != "master")' "${idx}" 2>>"${LOG_FILE}" | sort -V | tail -n1 ;;
-        *)
-            local r="${REQ#v}"
-            local hit
-            hit=$(jq -r --arg v "${r}" 'keys[] | select(startswith($v))' "${idx}" 2>>"${LOG_FILE}" | sort -V | tail -n1)
-            [ -z "${hit}" ] && fail_unresolved "no Zig version starts with '${REQ}'"
-            echo "${hit}" ;;
-    esac
+    local idx="${RUN_SCRATCH}/zig.json"
+    case "${REQ}" in nightly|dev|tip|edge|master|canary) echo "master"; return 0 ;; esac
+    fetch_json "https://ziglang.org/download/index.json" "${idx}" || feed_down "ziglang.org index unreachable"
+    jq -r 'keys[] | select(. != "master")' "${idx}" 2>>"${LOG_FILE}" | pick_version
 }
 
 resolve_dart() {
-    local channel="stable" ver_url
+    local channel f="${RUN_SCRATCH}/dart.json"
     case "${REQ}" in
         latest|stable|current|default|lts) channel="stable" ;;
-        alpha|beta|rc|pre|preview)         channel="beta" ;;
         nightly|dev|tip|edge|canary)       channel="dev" ;;
-        *)
-        local r="${REQ#v}"
-            # exact versions live under their own release dirs
-            echo "__EXACT__${r}"; return 0 ;;
+        [0-9]*)
+            case "${REQ}" in *beta*) channel="beta" ;; *dev*) channel="dev" ;; *) channel="stable" ;; esac
+            fetch_json "https://storage.googleapis.com/storage/v1/b/dart-archive/o?prefix=channels/${channel}/release/&delimiter=/&maxResults=5000" "${f}" \
+                || feed_down "dart-archive listing unreachable"
+            jq -r '.prefixes[]? | split("/")[3]' "${f}" 2>>"${LOG_FILE}" | pick_version
+            return ;;
+        *)                                 channel="beta" ;;
     esac
-    ver_url="https://storage.googleapis.com/dart-archive/channels/${channel}/release/latest/VERSION"
-    local f="${RUN_SCRATCH}/potenfyr-dart-ver.json"
-    fetch_json "${ver_url}" "${f}" || fail_unresolved "dart-archive ${channel} channel unreachable"
-    local v
-    v=$(jq -r '.version // empty' "${f}" 2>>"${LOG_FILE}")
-    [ -n "${v}" ] && v_info "INFO" "Dart channel '${channel}' -> ${v}"
-    echo "${v}"
+    fetch_json "https://storage.googleapis.com/dart-archive/channels/${channel}/release/latest/VERSION" "${f}" || feed_down "dart-archive ${channel} channel unreachable"
+    jq -r '.version // empty' "${f}" 2>>"${LOG_FILE}" | tr -d '\r'
+}
+
+resolve_swift() {
+    local idx="${RUN_SCRATCH}/swift.json"
+    fetch_json "https://www.swift.org/api/v1/install/releases.json" "${idx}" || feed_down "swift.org release feed unreachable"
+    jq -r '.[].name' "${idx}" 2>>"${LOG_FILE}" | pick_version
 }
 
 # =============================================================================
 # Dispatch
 # =============================================================================
-LANG_NORM="$(norm_lang "${LANG_IN}")"
-
-# Re-key the cache now that the language is normalized, then try a TTL hit
-CACHE_FILE="${CACHE_ROOT}/$( _cache_key "${LANG_NORM}__${REQ}" )"
 cache_lookup
 
+# "|| exit $?": the resolvers run in a subshell that already explained the error.
 case "${LANG_NORM}" in
-    nodejs)  RESOLVED="$(resolve_nodejs)" ;;
-    bun)     RESOLVED="$(resolve_bun)" ;;
-    deno)    RESOLVED="$(resolve_deno)" ;;
-    python)  RESOLVED="$(resolve_python)" ;;
-    go)      RESOLVED="$(resolve_go)" ;;
-    rust)    RESOLVED="$(resolve_rust)" ;;
-    java)    RESOLVED="$(resolve_java)" ;;
-    dotnet)  RESOLVED="$(resolve_dotnet)" ;;
-    zig)     RESOLVED="$(resolve_zig)" ;;
-    dart)
-        RESOLVED="$(resolve_dart)"
-        [[ "${RESOLVED}" == __EXACT__* ]] && RESOLVED="${RESOLVED#__EXACT__}"
-        ;;
-    *)
-        # Previously-pinned languages now resolve dynamically too. Anything not
-        # covered below stays passthrough (validated) and the installer reports
-        # exactly what it can and cannot honor.
-        local eol="${RUN_SCRATCH}/potenfyr-eol-generic.json"
-        case "${LANG_NORM}" in
-            julia|nim|swift)
-                # Different upstream feeds per language (endoflife lacks nim/swift)
-                jf="${RUN_SCRATCH}/potenfyr-${LANG_NORM}-ver.json"
-                if [ "${LANG_NORM}" = "julia" ]; then
-                    fetch_json "https://endoflife.date/api/julia.json" "${jf}" || { RESOLVED="${REQ}"; }
-                elif [ "${LANG_NORM}" = "nim" ]; then
-                    fetch_json "https://api.github.com/repos/nim-lang/Nim/tags?per_page=60" "${jf}" || { RESOLVED="${REQ}"; }
-                else
-                    fetch_json "https://www.swift.org/api/v1/install/releases.json" "${jf}" || { RESOLVED="${REQ}"; }
-                fi
-
-                if [ -s "${jf}" ]; then
-                    case "${LANG_NORM}" in
-                        julia)
-                            case "${REQ}" in
-                                latest|stable|current|default|lts)
-                                    RESOLVED=$(jq -r '.[0].latest // empty' "${jf}" 2>>"${LOG_FILE}") ;;
-                                alpha|beta|rc|pre|preview|nightly|dev)
-                                    RESOLVED=$(jq -r '.[0].latest // empty' "${jf}" 2>>"${LOG_FILE}") ;;
-                                *)
-                                    r="${REQ#v}"
-                                    if [[ "${r}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-                                        RESOLVED=$(jq -r --arg c "${r}" '.[] | select(.cycle == $c) | .latest // empty' "${jf}" 2>>"${LOG_FILE}")
-                                    elif [[ "${r}" =~ ^[0-9]+$ ]]; then
-                                        RESOLVED=$(jq -r --arg c "${r}" '[.[] | select(.cycle | startswith($c + "."))][0].latest // empty' "${jf}" 2>>"${LOG_FILE}")
-                                    else
-                                        RESOLVED=$(jq -r --arg v "${r}" '.[].latest | select(. == $v) // empty' "${jf}" 2>>"${LOG_FILE}")
-                                    fi
-                                    ;;
-                            esac
-                            ;;
-                        nim)
-                            # First stable semver tag (skip rc/alpha/devel)
-                            RESOLVED=$(jq -r '[.[].name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty' "${jf}" 2>>"${LOG_FILE}" | sed 's/^v//')
-                            if [[ "${REQ}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-                                r="${REQ#v}"
-                                RESOLVED=$(jq -r --arg p "v${r}" '[.[].name | select(test("^" + $p + "(\\.[0-9]+)?$"))][0] // empty' "${jf}" 2>>"${LOG_FILE}" | sed 's/^v//')
-                                [ -z "${RESOLVED}" ] && fail_unresolved "no Nim release starts with '${REQ}'"
-                            fi
-                            ;;
-                        swift)
-                            # entries look like {"name": "6.0.2", ...} (newest last)
-                            RESOLVED=$(jq -r '.[-1].name // empty' "${jf}" 2>>"${LOG_FILE}")
-                            if [[ "${REQ}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-                                r="${REQ#v}"
-                                RESOLVED=$(jq -r --arg p "${r}" '[.[].name | select(test("^" + $p + "(\\.[0-9]+)?$"))][-1] // empty' "${jf}" 2>>"${LOG_FILE}")
-                                [ -z "${RESOLVED}" ] && fail_unresolved "no Swift release matches '${REQ}'"
-                            fi
-                            ;;
-                    esac
-                    [ -z "${RESOLVED}" ] && fail_unresolved "no ${LANG_NORM} release matches '${REQ}'"
-                else
-                    v_warn "${LANG_NORM} feed unreachable; passing '${REQ}' to installer."
-                    RESOLVED="${REQ}"
-                fi
-                ;;
-            gleam)
-                fetch_json "https://api.github.com/repos/gleam-lang/gleam/releases/latest" "${RUN_SCRATCH}/potenfyr-gleam.json" || \
-                    fail_unresolved "GitHub feed unreachable"
-                RESOLVED=$(jq -r '.tag_name // empty' "${RUN_SCRATCH}/potenfyr-gleam.json" 2>>"${LOG_FILE}" | sed 's/^v//')
-                [ -z "${RESOLVED}" ] && fail_unresolved "could not read latest gleam tag"
-                [[ "${REQ}" =~ ^[0-9] ]] && RESOLVED="${REQ#v}"
-                ;;
-            *)
-                # Truly passthrough families (validated earlier)
-                case "${REQ}" in
-                    latest|stable|lts|current|default|alpha|beta|rc|pre|preview|nightly|dev|tip|edge|canary|master)
-                        v_info "INFO" "${LANG_IN}: channel '${REQ}' accepted." ;;
-                    *) : ;;
-                esac
-                RESOLVED="${REQ}"
-                ;;
-        esac
-        ;;
+    nodejs)  RESOLVED="$(resolve_nodejs)" || exit $? ;;
+    bun)     RESOLVED="$(resolve_bun)" || exit $? ;;
+    deno)    RESOLVED="$(resolve_tags denoland/deno v)" || exit $? ;;
+    python)  RESOLVED="$(resolve_tags python/cpython v)" || exit $? ;;
+    go)      RESOLVED="$(resolve_go)" || exit $? ;;
+    rust)    RESOLVED="$(resolve_rust)" || exit $? ;;
+    java)    RESOLVED="$(resolve_java)" || exit $? ;;
+    dotnet)  RESOLVED="$(resolve_dotnet)" || exit $? ;;
+    zig)     RESOLVED="$(resolve_zig)" || exit $? ;;
+    dart)    RESOLVED="$(resolve_dart)" || exit $? ;;
+    swift)   RESOLVED="$(resolve_swift)" || exit $? ;;
+    julia)   RESOLVED="$(resolve_tags JuliaLang/julia v)" || exit $? ;;
+    nim)     RESOLVED="$(resolve_tags nim-lang/Nim v)" || exit $? ;;
+    gleam)   RESOLVED="$(resolve_tags gleam-lang/gleam v)" || exit $? ;;
+    odin)    RESOLVED="${REQ}"; [[ "${REQ}" == dev-* ]] || RESOLVED="latest" ;;
+    *)       RESOLVED="${REQ}" ;;   # image/system packages: the installer reports what it can honor
 esac
 
-if [ -z "${RESOLVED:-}" ]; then
-    fail_unresolved "resolver produced an empty result (upstream outage?)"
-fi
+[ -n "${RESOLVED}" ] || fail_unresolved "no ${LANG_NORM} release matches it (or the upstream feed was empty)."
 
 _vlog "OK" "resolved ${LANG_IN} '${REQ}' -> '${RESOLVED}'"
 v_info "RESOLVE" "${LANG_IN}: '${REQ}' -> ${RESOLVED}"

@@ -323,6 +323,7 @@ RUNTIME_VERSION=lts        -> Long-Term Support release line
 RUNTIME_VERSION=beta       -> Beta / Preview channel (if upstream exists)
 RUNTIME_VERSION=nightly    -> Canary / Nightly builds (Node, Rust, Zig master, Bun canary)
 RUNTIME_VERSION=22         -> Highest 22.x release matching feed
+RUNTIME_VERSION=1.28rc1    -> Exact pre-release (also 3.16.0a3, 27.0.0-alpha.0.5.0)
 ```
 
 ### Companion Runtimes

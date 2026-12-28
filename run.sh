@@ -108,9 +108,10 @@ sweep_stray_processes() {
     for _p in $(ps -eo pid=,ppid= 2>/dev/null | awk -v me="${_me}" '$2 == 1 && $1 != me {print $1}'); do
         [ -n "${_p}" ] && [ "${_p}" -gt 1 ] 2>/dev/null || continue
         [ "${_p}" = "${STOP_WATCHER_PID:-0}" ] && continue
+        [ "${_p}" = "${GIT_WATCHER_PID:-0}" ] && continue
         _name="$(ps -o comm= -p "${_p}" 2>/dev/null || echo '')"
         case "${_name}" in
-            tee|stdbuf|ps|awk|sed|grep) continue ;;
+            ""|tee|stdbuf|ps|awk|sed|grep|Xvfb) continue ;;   # "" = already gone (our own ps pipeline)
         esac
         if [ "${mode}" = "quick" ]; then
             kill -9 "${_p}" 2>/dev/null || true
@@ -832,6 +833,8 @@ _runtime_canon() {
         py|python|python3)                      echo python ;;
         golang|go)                              echo go ;;
         rs|rust|cargo|rustc)                    echo rust ;;
+        java|jdk|openjdk|temurin)               echo java ;;
+        dotnet|csharp|fsharp|vb)                echo dotnet ;;
         *)                                      _pf_lc "$1" ;;
     esac
 }
@@ -889,10 +892,9 @@ DEBUG="${DEBUG:-0}"
 
 # LANGUAGE_VERSION (DB_VERSION-style alias used by some panels/eggs) falls back
 # to RUNTIME_VERSION when set; RUNTIME_VERSION stays the canonical variable.
-if [ -n "${LANGUAGE_VERSION:-}" ]; then
-    RUNTIME_VERSION="${RUNTIME_VERSION:-${LANGUAGE_VERSION}}"
-    export RUNTIME_VERSION
-fi
+case "${RUNTIME_VERSION:-latest}" in
+    auto|latest|default|none) export RUNTIME_VERSION="${LANGUAGE_VERSION:-latest}" ;;
+esac
 
 normalize_settings
 [ "${DEBUG}" = "1" ] && set -x
@@ -926,6 +928,8 @@ fi
 #     branch. Any failure is non-fatal: the installed launcher keeps running.
 if [ "${EGG_UPDATE_CHECKED:-0}" != "1" ]; then
     EGG_UPDATE_URL="${EGG_UPDATE_URL:-https://raw.githubusercontent.com/PotenFYR-Studios/Prog-Language-Eggs/master/egg-programming-multi.json}"
+    # This repository has no "main" branch; panels that stored such a URL never updated.
+    EGG_UPDATE_URL="${EGG_UPDATE_URL/Prog-Language-Eggs\/main\//Prog-Language-Eggs/master/}"
     AUTO_UPDATE_EGG="${AUTO_UPDATE_EGG:-1}"
 
     # Servers created before these variables existed: persist the defaults so
@@ -1262,7 +1266,9 @@ fi
 # -----------------------------------------------------------------------------
 # 3. Apply Starter Template if requested
 # -----------------------------------------------------------------------------
-if [ -n "${STARTER_TEMPLATE}" ] && [ "${STARTER_TEMPLATE}" != "empty" ]; then
+# Only into an empty workspace: the variable stays set in the panel, and
+# regenerating on every boot overwrote the user's edited files.
+if [ "${FILE_COUNT}" -eq 0 ] && [ -n "${STARTER_TEMPLATE}" ] && [ "${STARTER_TEMPLATE}" != "empty" ]; then
     log "Generating starter project for template: '${STARTER_TEMPLATE}'..."
     case "${STARTER_TEMPLATE}" in
         nodejs|javascript|js)
@@ -1541,6 +1547,91 @@ EOF
 EOF
             LANGUAGE="static"
             ;;
+
+        java)
+            cat << 'EOF' > Main.java
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        int port = Integer.parseInt(System.getenv().getOrDefault("SERVER_PORT", "8080"));
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
+        server.createContext("/", exchange -> {
+            byte[] body = "{\"status\":\"online\",\"message\":\"Hello from PotenFYR Java Egg!\"}".getBytes();
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        System.out.println("[PotenFYR] Java server listening on port " + port);
+    }
+}
+EOF
+            LANGUAGE="java"
+            MAIN_FILE="Main.java"
+            ;;
+
+        dotnet|csharp)
+            # Target whichever SDK is active instead of a hardcoded framework.
+            cat << 'EOF' > server.csproj
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+EOF
+            cat << 'EOF' > Program.cs
+var app = WebApplication.CreateBuilder(args).Build();
+app.MapGet("/", () => new { status = "online", message = "Hello from PotenFYR .NET Egg!" });
+app.Run($"http://0.0.0.0:{Environment.GetEnvironmentVariable("SERVER_PORT") ?? "8080"}");
+EOF
+            LANGUAGE="dotnet"
+            MAIN_FILE="Program.cs"
+            ;;
+
+        c-cpp|cpp|c)
+            cat << 'EOF' > main.c
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(void) {
+    const char *env = getenv("SERVER_PORT");
+    int port = env ? atoi(env) : 8080, on = 1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) || listen(fd, 64)) { perror("listen"); return 1; }
+    printf("[PotenFYR] C server listening on port %d\n", port);
+    fflush(stdout);
+    for (;;) {
+        char buf[4096];
+        const char *body = "{\"status\":\"online\",\"message\":\"Hello from PotenFYR C Egg!\"}";
+        int client = accept(fd, NULL, NULL);
+        if (client < 0) continue;
+        if (read(client, buf, sizeof buf) > 0)
+            dprintf(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
+        close(client);
+    }
+}
+EOF
+            LANGUAGE="c-cpp"
+            MAIN_FILE="main.c"
+            ;;
+
+        *)
+            # php, ruby, ...: section 9 writes the default entry file for the language
+            LANGUAGE="${STARTER_TEMPLATE}"
+            ;;
     esac
     ok "Starter template generated"
 fi
@@ -1751,7 +1842,19 @@ _lang_score() { # _lang_score <language> -> prints score
 
 detect_language() {
     if [ "${LANGUAGE}" != "auto" ] && [ -n "${LANGUAGE}" ]; then
-        echo "${LANGUAGE}" | tr '[:upper:]' '[:lower:]'
+        # Aliases no later branch knows would silently fall through to Node.js.
+        case "$(_pf_lc "${LANGUAGE}")" in
+            node)                         echo nodejs ;;
+            python3)                      echo python ;;
+            rs|cargo|rustc)               echo rust ;;
+            jdk|openjdk|temurin)          echo java ;;
+            csharp|fsharp|vb|net|.net)    echo dotnet ;;
+            c|cpp|c++|cxx)                echo c-cpp ;;
+            rb)                           echo ruby ;;
+            sh|shell)                     echo bash ;;
+            html)                         echo static ;;
+            *)                            _pf_lc "${LANGUAGE}" ;;
+        esac
         return
     fi
 
@@ -1761,7 +1864,7 @@ detect_language() {
         fi
     fi
 
-    if [ -f "bun.lockb" ] || [ -f "bunfig.toml" ]; then
+    if [ -f "bun.lock" ] || [ -f "bun.lockb" ] || [ -f "bunfig.toml" ]; then
         echo "bun"; return
     fi
     if [ -f "deno.json" ] || [ -f "deno.jsonc" ]; then
@@ -1842,9 +1945,8 @@ mkdir -p "${ENV_ROOT}" "${RESOLVED_CACHE_DIR}" 2>/dev/null || true
 
 resolve_runtime_version() {
     # Resolves once per boot; cached under .environments/.resolved/<lang>
-    local lang="$1" req="${RUNTIME_VERSION:-latest}" cache_file out rc=0
-    [ -z "${req}" ] && req="latest"
-    case "${req}" in latest|stable|lts|auto) cache_file="" ;; esac
+    # stdout is the return value: every message here must go to stderr.
+    local lang="$1" req="${RUNTIME_VERSION:-latest}" out
 
     local resolver="/usr/local/bin/resolve-version.sh"
     [ -f "${resolver}" ] || resolver="/resolve-version.sh"
@@ -1855,13 +1957,12 @@ resolve_runtime_version() {
             -o ${POTENFYR_SCRATCH:-${WORK_DIR:-${PWD}}/.scratch}/launcher/resolve-version.sh 2>/dev/null || true
         resolver="${POTENFYR_SCRATCH:-${WORK_DIR:-${PWD}}/.scratch}/launcher/resolve-version.sh"
     fi
-    [ -f "${resolver}" ] || { warn "Version resolver unavailable; continuing with raw request '${req}'."; echo "${req}"; return 0; }
+    [ -f "${resolver}" ] || { warn "Version resolver unavailable; continuing with raw request '${req}'." >&2; echo "${req}"; return 0; }
 
     if ! out=$(bash "${resolver}" "${lang}" "${req}"); then
-        rc=$?
-        warn "Version request '${req}' rejected for ${lang}. Falling back to installer defaults."
-        echo ""
-        return $rc
+        warn "Version request '${req}' could not be used for ${lang} - running the version shipped in the image." >&2
+        _egg_error_log "launcher" "RUNTIME_VERSION='${req}' rejected for ${lang} - see .logs/version-resolver.log"
+        return 1
     fi
     printf '%s\n' "${out}"
     printf '%s\n' "${out}" > "${RESOLVED_CACHE_DIR}/${lang}" 2>/dev/null || true
@@ -1869,22 +1970,23 @@ resolve_runtime_version() {
 
 env_series_of() { # compatibility domain: which versions share one environment folder
     local lang="$1" v="${2:-}"
-    local r="${v#v}"
+    local r="${v#v}" mm=""
+    [[ "${r}" =~ ^[0-9]+\.[0-9]+ ]] && mm="${BASH_REMATCH[0]}"   # major.minor, also for 1.28rc1
     case "${lang}" in
         nodejs|javascript|js|typescript|ts)
             [[ "${r}" =~ ^[0-9]+ ]] && echo "node${r%%.*}" || echo "current" ;;
         python|py)
-            if [[ "${r}" =~ ^[0-9]+\.[0-9]+ ]]; then echo "py${r%.*}"; elif [[ "${r}" =~ ^[0-9]+ ]]; then echo "py${r}.x"; else echo "current"; fi ;;
+            if [ -n "${mm}" ]; then echo "py${mm}"; elif [[ "${r}" =~ ^[0-9]+ ]]; then echo "py${r}.x"; else echo "current"; fi ;;
         golang|go)
-            if [[ "${r}" =~ ^[0-9]+\.[0-9]+ ]]; then echo "go${r%.*}"; else echo "current"; fi ;;
+            if [ -n "${mm}" ]; then echo "go${mm}"; else echo "current"; fi ;;
         java)
             [[ "${r}" =~ ^[0-9]+ ]] && echo "jdk${r%%.*}" || echo "current" ;;
         dotnet)
-            if [[ "${r}" =~ ^[0-9]+\.[0-9]+ ]]; then echo "net${r%.*}"; elif [[ "${r}" =~ ^[0-9]+$ ]]; then echo "net${r}.0"; else echo "current"; fi ;;
+            if [ -n "${mm}" ]; then echo "net${mm}"; elif [[ "${r}" =~ ^[0-9]+$ ]]; then echo "net${r}.0"; else echo "current"; fi ;;
         bun|deno|php|ruby|zig|dart|swift|julia|nim)
             [[ "${r}" =~ ^[0-9]+ ]] && echo "${lang}-${r%%.*}" || echo "current" ;;
         rust)
-            case "${r}" in stable|beta|nightly) echo "rust-${r}" ;; *) [[ "${r}" =~ ^[0-9]+\.[0-9]+ ]] && echo "rust-${r%.*}" || echo "rust-stable" ;; esac ;;
+            case "${r}" in stable|beta*|nightly*) echo "rust-${r%%-*}" ;; *) [ -n "${mm}" ] && echo "rust-${mm}" || echo "rust-stable" ;; esac ;;
         *)
             echo "default" ;;
     esac
@@ -1921,18 +2023,21 @@ scan_retained_environments() {
 }
 
 setup_isolated_environment() {
-    local resolved_ver=""
-    if resolved_ver=$(resolve_runtime_version "${DETECTED_LANG}"); then
-        [ -n "${resolved_ver}" ] && RUNTIME_VERSION_RESOLVED="${resolved_ver}"
+    read_env_active || true
+    # A version pinned for the previous language says nothing about this one.
+    if [ -n "${ENV_PREV_LANG}" ] && [ "$(_runtime_canon "${ENV_PREV_LANG}")" != "$(_runtime_canon "${DETECTED_LANG}")" ] \
+            && grep -qxF "RUNTIME_VERSION=${RUNTIME_VERSION:-}" "${CONF_FILE}" 2>/dev/null; then
+        sed -i '/^RUNTIME_VERSION=/d' "${CONF_FILE}" 2>/dev/null || true
+        RUNTIME_VERSION="latest"
     fi
-    : "${RUNTIME_VERSION_RESOLVED:=${RUNTIME_VERSION:-}}"
+    # Empty = nothing resolved: the image's own version runs, and is what the card shows.
+    RUNTIME_VERSION_RESOLVED="$(resolve_runtime_version "${DETECTED_LANG}")" || RUNTIME_VERSION_RESOLVED=""
     export RUNTIME_VERSION_RESOLVED
 
     ENV_SERIES=$(env_series_of "${DETECTED_LANG}" "${RUNTIME_VERSION_RESOLVED}")
     ENV_DIR="${ENV_ROOT}/${DETECTED_LANG}/${ENV_SERIES}"
     mkdir -p "${ENV_DIR}/bin" 2>/dev/null || true
 
-    read_env_active || true
     if [ -n "${ENV_PREV_LANG}" ]; then
         if [ "${ENV_PREV_LANG}" = "${DETECTED_LANG}" ] && [ "${ENV_PREV_SERIES}" = "${ENV_SERIES}" ]; then
             info "Environment reused: ${DETECTED_LANG} [${ENV_SERIES}] (compatible series)."
@@ -1994,12 +2099,28 @@ setup_isolated_environment() {
 
 setup_isolated_environment
 
+# active_runtime_bin <runtime> [version]: bin directory of an installed runtime.
+# install-runtime.sh records "<version>|<bin directory>" per runtime; /opt/runtimes
+# is container-local (this boot), .runtimes lives on the server volume.
+active_runtime_bin() {
+    local base ver dir
+    for base in /opt/runtimes "${WORK_DIR}/.runtimes"; do
+        IFS='|' read -r ver dir 2>/dev/null < "${base}/.active/$(_runtime_canon "$1")" || continue
+        [ -n "${2:-}" ] && [ "${ver}" != "$2" ] && continue
+        [ -d "${dir}" ] && { printf '%s\n' "${dir}"; return 0; }
+    done 2>/dev/null
+    return 1
+}
+RUNTIME_BASE="/opt/runtimes"
+[ -w "${RUNTIME_BASE}" ] || RUNTIME_BASE="${WORK_DIR}/.runtimes"
 
 if [ -n "${CUSTOM_RUNTIME_URL:-}" ]; then
     if ! valid_http_url "${CUSTOM_RUNTIME_URL}"; then
         fail "CUSTOM_RUNTIME_URL must be a valid http(s) URL (got: $(redact_url "${CUSTOM_RUNTIME_URL}"))."
     fi
-    if [ -f /usr/local/bin/install-runtime.sh ]; then
+    # The entrypoint normally installed it already this boot
+    if [ -f /usr/local/bin/install-runtime.sh ] \
+            && ! active_runtime_bin custom "$(printf '%s' "${CUSTOM_RUNTIME_URL}" | sha256sum | cut -c1-16)" >/dev/null; then
         log "Downloading and configuring custom runtime from $(redact_url "${CUSTOM_RUNTIME_URL}")..."
         /usr/local/bin/install-runtime.sh "custom" "${CUSTOM_RUNTIME_URL}" "${WORK_DIR}/.runtimes" || true
     fi
@@ -2070,10 +2191,27 @@ build_isolated_environment() {
     if [ -n "${EXTRA_RUNTIMES:-}" ]; then
         local IFS=','
         for ext in ${EXTRA_RUNTIMES}; do
-            ext=$(echo "${ext}" | tr -d "[:space:]" | tr "[:upper:]" "[:lower:]")
+            ext=$(echo "${ext%%@*}" | tr -d "[:space:]" | tr "[:upper:]" "[:lower:]")
+            [ -n "${ext}" ] && ! runtime_skipped "${ext}" || continue
+            local ext_bin
+            ext_bin="$(active_runtime_bin "${ext}")" && ISO_PATH="${ext_bin}:${ISO_PATH}"
             [ -d "/opt/runtimes/${ext}/bin" ] && ISO_PATH="/opt/runtimes/${ext}/bin:${ISO_PATH}"
             [ -d "${WORK_DIR}/.runtimes/${ext}/bin" ] && ISO_PATH="${WORK_DIR}/.runtimes/${ext}/bin:${ISO_PATH}"
         done
+    fi
+
+    # 6. The resolved version of the main language wins over image and companions
+    local main_bin
+    if [ -n "${RUNTIME_VERSION_RESOLVED:-}" ] && main_bin="$(active_runtime_bin "${lang}" "${RUNTIME_VERSION_RESOLVED}")"; then
+        ISO_PATH="${main_bin}:${ISO_PATH}"
+        case "$(_runtime_canon "${lang}")" in
+            java)   export JAVA_HOME="${main_bin%/bin}" ;;
+            dotnet) export DOTNET_ROOT="${main_bin}" ;;
+            python) [ -x "${WORK_DIR}/.venv/bin/python" ] && ISO_PATH="${WORK_DIR}/.venv/bin:${ISO_PATH}" ;;
+        esac
+    fi
+    if [ -n "${CUSTOM_RUNTIME_URL:-}" ] && main_bin="$(active_runtime_bin custom)"; then
+        ISO_PATH="${main_bin}:${ISO_PATH}"
     fi
 
     export PATH="${ISO_PATH}"
@@ -2157,8 +2295,22 @@ ensure_local_runtime() {
             command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1 || needed=1 ;;
     esac
 
+    # bun/deno as a TypeScript runner: RUNTIME_VERSION describes Node.js, not them.
+    local want="${RUNTIME_VERSION_RESOLVED:-latest}"
+    [ "${lang}" = "${DETECTED_LANG}" ] || want="latest"
+
+    # A present binary is not enough: it must be the requested version. (Installers
+    # in older images write no marker and cannot switch versions - leave those be.)
+    if [ "${needed}" -eq 0 ] && [ -n "${RUNTIME_VERSION_RESOLVED:-}" ] && [ "${lang}" = "${DETECTED_LANG}" ] \
+            && ! runtime_skipped "${lang}" && grep -qs '/\.active/' /usr/local/bin/install-runtime.sh; then
+        case "$(_runtime_canon "${lang}")" in
+            node|bun|deno|python|go|rust|java|dotnet|zig|dart|swift|julia|nim|gleam|odin)
+                active_runtime_bin "${lang}" "${want}" >/dev/null || needed=1 ;;
+        esac
+    fi
+
     if [ "${needed}" -eq 1 ]; then
-        log "Runtime binary for '${lang}' not found in system PATH. Installing locally to container..."
+        log "Provisioning ${lang} ${want}..."
         local inst_script=""
         if [ -f "/usr/local/bin/install-runtime.sh" ]; then
             inst_script="/usr/local/bin/install-runtime.sh"
@@ -2172,10 +2324,10 @@ ensure_local_runtime() {
         fi
 
         if [ -f "${inst_script}" ]; then
-            if ! bash "${inst_script}" "${lang}" "${RUNTIME_VERSION_RESOLVED:-${RUNTIME_VERSION:-latest}}" "${WORK_DIR}/.runtimes"; then
-                warn "Runtime install failed for '${lang}' - the app may fail to start."
+            if ! bash "${inst_script}" "${lang}" "${want}" "${RUNTIME_BASE}"; then
+                warn "Runtime install failed for '${lang}' ${want} - using the version in the image, if there is one."
                 warn "Check network egress, or pin RUNTIME_VERSION to an available release, then restart."
-                _egg_error_log "launcher" "runtime install failed: ${lang} ${RUNTIME_VERSION_RESOLVED:-${RUNTIME_VERSION:-latest}}"
+                _egg_error_log "launcher" "runtime install failed: ${lang} ${want}"
             fi
             build_isolated_environment
         else
@@ -2214,10 +2366,13 @@ if [ -n "${EXTRA_RUNTIMES:-}" ] && [ "${EXTRA_RUNTIMES}" != "none" ] && [ "${EXT
         ext="${ext_full%%@*}"; ext_ver="${ext_full#*@}"
         [ "${ext_ver}" = "${ext_full}" ] && ext_ver="latest"
         ext=$(echo "${ext}" | tr '[:upper:]' '[:lower:]')
-        if ! command -v "${ext}" >/dev/null 2>&1; then
+        if runtime_skipped "${ext}" || [ -f "/opt/runtimes/.active/$(_runtime_canon "${ext}")" ]; then
+            continue   # excluded, or installed by the entrypoint this boot
+        fi
+        if [ "${ext_ver}" != "latest" ] || ! command -v "${ext}" >/dev/null 2>&1; then
             log "Installing companion runtime '${ext}' (version: ${ext_ver})..."
             (
-                if /usr/local/bin/install-runtime.sh "${ext}" "${ext_ver}" "${WORK_DIR}/.runtimes" \
+                if /usr/local/bin/install-runtime.sh "${ext}" "${ext_ver}" "${RUNTIME_BASE}" \
                         >>"${_CLOG}/runtime-install-${ext}.log" 2>&1; then
                     : >"${_CLOG}/.${ext}.install-ok"
                 else
@@ -2297,17 +2452,29 @@ if [ "${AUTO_INSTALL_DEPS}" = "1" ]; then
         case "${DETECTED_LANG}" in
             nodejs|javascript|js|typescript|ts)
                 if [ -f "package.json" ]; then
-                    if [ -f "pnpm-lock.yaml" ] && command -v pnpm >/dev/null 2>&1; then
+                    # PACKAGE_MANAGER wins when set to a JS tool; auto goes by lockfile.
+                    _js_pm="$(_pf_lc "${PACKAGE_MANAGER:-auto}")"
+                    case "${_js_pm}" in
+                        npm|pnpm|yarn|bun)
+                            command -v "${_js_pm}" >/dev/null 2>&1 || { warn "PACKAGE_MANAGER=${_js_pm} is not installed - using npm."; _js_pm="npm"; } ;;
+                        *)
+                            _js_pm="npm"
+                            if [ -f "pnpm-lock.yaml" ] && command -v pnpm >/dev/null 2>&1; then _js_pm="pnpm"
+                            elif [ -f "yarn.lock" ] && command -v yarn >/dev/null 2>&1; then _js_pm="yarn"
+                            elif { [ -f "bun.lock" ] || [ -f "bun.lockb" ]; } && command -v bun >/dev/null 2>&1; then _js_pm="bun"
+                            fi ;;
+                    esac
+                    if [ "${_js_pm}" = "pnpm" ]; then
                         log "Installing via pnpm..."
                         pnpm install --prefer-offline --frozen-lockfile >>"${_dep_log}" 2>&1 \
                             || pnpm install --prefer-offline >>"${_dep_log}" 2>&1 \
                             || { warn "pnpm install failed - see .logs/dependency-install.log"; _egg_error_log "launcher" "pnpm install failed - see .logs/dependency-install.log"; _DEP_FAILED=1; }
-                    elif [ -f "yarn.lock" ] && command -v yarn >/dev/null 2>&1; then
+                    elif [ "${_js_pm}" = "yarn" ]; then
                         log "Installing via yarn..."
                         yarn install --prefer-offline --frozen-lockfile >>"${_dep_log}" 2>&1 \
                             || yarn install --prefer-offline >>"${_dep_log}" 2>&1 \
                             || { warn "yarn install failed - see .logs/dependency-install.log"; _egg_error_log "launcher" "yarn install failed - see .logs/dependency-install.log"; _DEP_FAILED=1; }
-                    elif [ -f "bun.lockb" ] && command -v bun >/dev/null 2>&1; then
+                    elif [ "${_js_pm}" = "bun" ]; then
                         log "Installing via bun..."
                         bun install --prefer-offline >>"${_dep_log}" 2>&1 \
                             || { warn "bun install failed - see .logs/dependency-install.log"; _egg_error_log "launcher" "bun install failed - see .logs/dependency-install.log"; _DEP_FAILED=1; }
@@ -2373,12 +2540,23 @@ if [ "${AUTO_INSTALL_DEPS}" = "1" ]; then
                             log "No requirements.txt found - nothing to install for ${_py_pm}."
                         else
                             _py_venv="${WORK_DIR}/.venv"
+                            # The venv is bound to the interpreter that created it. After a
+                            # version switch, set it aside and build a new one.
+                            _py_exe="$(active_runtime_bin python "${RUNTIME_VERSION_RESOLVED:-none}")/python3"
+                            [ -x "${_py_exe}" ] || _py_exe="python3"
+                            _py_mm='import sys; print("%d.%d" % sys.version_info[:2])'
+                            if [ "${_py_exe}" != "python3" ] && [ -d "${_py_venv}" ] \
+                                    && [ "$("${_py_venv}/bin/python" -c "${_py_mm}" 2>/dev/null)" != "$("${_py_exe}" -c "${_py_mm}" 2>/dev/null)" ]; then
+                                warn "Python version changed - rebuilding .venv (the old one is kept as .venv.previous)."
+                                rm -rf "${_py_venv}.previous"
+                                mv "${_py_venv}" "${_py_venv}.previous"
+                            fi
                             if [ ! -x "${_py_venv}/bin/python" ]; then
                                 log "Creating project virtualenv (.venv) for ${_py_pm}..."
                                 if [ "${_py_pm}" = "uv" ]; then
-                                    uv venv "${_py_venv}" >>"${_dep_log}" 2>&1 || python3 -m venv "${_py_venv}" >>"${_dep_log}" 2>&1
+                                    uv venv --python "${_py_exe}" "${_py_venv}" >>"${_dep_log}" 2>&1 || "${_py_exe}" -m venv "${_py_venv}" >>"${_dep_log}" 2>&1
                                 else
-                                    python3 -m venv "${_py_venv}" >>"${_dep_log}" 2>&1
+                                    "${_py_exe}" -m venv "${_py_venv}" >>"${_dep_log}" 2>&1
                                 fi
                             fi
                             if [ -x "${_py_venv}/bin/python" ]; then
@@ -2435,19 +2613,22 @@ if [ "${AUTO_INSTALL_DEPS}" = "1" ]; then
 
             php)
                 if [ -f "composer.json" ] && command -v composer >/dev/null 2>&1; then
-                    composer install --no-interaction --prefer-dist --optimize-autoloader 2>/dev/null || composer install || true
+                    composer install --no-interaction --prefer-dist --optimize-autoloader >>"${_dep_log}" 2>&1 \
+                        || { warn "composer install failed - see .logs/dependency-install.log"; _egg_error_log "launcher" "composer install failed - see .logs/dependency-install.log"; _DEP_FAILED=1; }
                 fi
                 ;;
 
             ruby)
                 if [ -f "Gemfile" ] && command -v bundle >/dev/null 2>&1; then
-                    bundle install 2>/dev/null || true
+                    bundle install >>"${_dep_log}" 2>&1 \
+                        || { warn "bundle install failed - see .logs/dependency-install.log"; _egg_error_log "launcher" "bundle install failed - see .logs/dependency-install.log"; _DEP_FAILED=1; }
                 fi
                 ;;
 
             dotnet)
-                if ls *.csproj 1>/dev/null 2>&1 || ls *.sln 1>/dev/null 2>&1; then
-                    dotnet restore 2>/dev/null || true
+                if compgen -G '*.*proj' >/dev/null || compgen -G '*.sln*' >/dev/null; then
+                    dotnet restore >>"${_dep_log}" 2>&1 \
+                        || { warn "dotnet restore failed - see .logs/dependency-install.log"; _egg_error_log "launcher" "dotnet restore failed - see .logs/dependency-install.log"; _DEP_FAILED=1; }
                 fi
                 ;;
         esac
@@ -2470,11 +2651,12 @@ fi
 phase "Build Step"
 if [ -n "${BUILD_COMMAND}" ]; then
     log "Executing BUILD_COMMAND: ${BUILD_COMMAND}..."
-    if ! eval "${BUILD_COMMAND}"; then
+    if eval "${BUILD_COMMAND}"; then
+        ok "Build step finished"
+    else
         warn "BUILD_COMMAND failed (exit $?) - check output above for the compiler error."
         _egg_error_log "launcher" "BUILD_COMMAND failed: ${BUILD_COMMAND}"
     fi
-    ok "Build step finished"
 fi
 
 if [ "${CLEAN_BUILD_CACHE}" = "1" ]; then
@@ -2555,7 +2737,22 @@ resolve_main_file() {
             echo "start.sh"
             ;;
         *)
-            echo "index.js"
+            local ext="" f
+            case "${DETECTED_LANG}" in
+                rust)       [ -f src/main.rs ] && { echo "src/main.rs"; return; }; ext="rs" ;;
+                java)       [ -f Main.java ] && { echo "Main.java"; return; }; ext="java" ;;
+                dotnet)     [ -f Program.cs ] && { echo "Program.cs"; return; }; ext="cs" ;;
+                c-cpp)      ext="c"; compgen -G '*.cpp' >/dev/null && ext="cpp" ;;
+                zig|swift|dart|lua|nim|odin|gleam|groovy|v) ext="${DETECTED_LANG}" ;;
+                elixir) ext="exs" ;; erlang) ext="erl" ;; haskell) ext="hs" ;; perl) ext="pl" ;; r) ext="R" ;;
+                julia) ext="jl" ;; clojure) ext="clj" ;; crystal) ext="cr" ;; ocaml) ext="ml" ;; fortran) ext="f90" ;;
+                pascal) ext="pas" ;; cobol) ext="cob" ;; powershell|pwsh) ext="ps1" ;;
+            esac
+            [ -n "${ext}" ] || { echo "index.js"; return; }
+            for f in "main.${ext}" "bin/main.${ext}" "src/main.${ext}" "app.${ext}" "server.${ext}" *."${ext}"; do
+                [ -f "$f" ] && echo "$f" && return
+            done
+            echo "main.${ext}"
             ;;
     esac
 }
@@ -2768,7 +2965,6 @@ sync_resolved_startup() {
     if is_placeholder "${RUNTIME_VERSION:-}" && [ -n "${RUNTIME_VERSION_RESOLVED:-}" ]; then
         _pin_value "RUNTIME_VERSION" "${RUNTIME_VERSION_RESOLVED}"
     fi
-    is_placeholder "${LANGUAGE_VERSION:-}" && [ -n "${RUNTIME_VERSION_RESOLVED:-}" ] && _pin_value "LANGUAGE_VERSION" "${RUNTIME_VERSION_RESOLVED}"
     # MAIN_FILE: resolved entry point
     if is_placeholder "${MAIN_FILE:-}" && [ -n "${RESOLVED_MAIN}" ] && [ -f "${RESOLVED_MAIN}" ]; then
         _pin_value "MAIN_FILE" "${RESOLVED_MAIN}"
@@ -2810,19 +3006,44 @@ print_card_row() {
     printf " ${C_DIM}│${C_RESET}  ${C_LIME}◆${C_RESET} ${C_BOLD}%-15s${C_RESET} : ${color}%-35s${C_RESET} ${C_DIM}│${C_RESET}\n" "${label}" "${value}"
 }
 
+# What is really on PATH - not what was asked for.
+active_runtime_version() {
+    case "${DETECTED_LANG}" in
+        nodejs|javascript|js) node -v 2>/dev/null || echo "Node.js (not found)" ;;
+        bun)                  bun -v 2>/dev/null || echo "Bun (not found)" ;;
+        deno)                 deno -V 2>/dev/null || echo "Deno (not found)" ;;
+        typescript|ts)        node -v 2>/dev/null || bun -v 2>/dev/null || echo "TypeScript (not found)" ;;
+        python|py)            python3 --version 2>/dev/null || echo "Python (not found)" ;;
+        golang|go)            go version 2>/dev/null || echo "Go (not found)" ;;
+        rust|rs)              rustc --version 2>/dev/null || echo "Rust (not found)" ;;
+        java)                 if command -v java >/dev/null 2>&1; then java -version 2>&1 | grep -m1 version; else echo "Java (not found)"; fi ;;
+        php)                  if command -v php >/dev/null 2>&1; then php -r 'echo "PHP ", PHP_VERSION, "\n";'; else echo "PHP (not found)"; fi ;;
+        ruby)                 ruby -v 2>/dev/null || echo "Ruby (not found)" ;;
+        dotnet)               dotnet --version 2>/dev/null || echo ".NET (not found)" ;;
+        zig|dart|swift|julia|nim|gleam|odin)
+            local dir
+            if [ -n "${RUNTIME_VERSION_RESOLVED:-}" ] && dir="$(active_runtime_bin "${DETECTED_LANG}" "${RUNTIME_VERSION_RESOLVED}")"; then
+                echo "${DETECTED_LANG} ${RUNTIME_VERSION_RESOLVED}"
+            else
+                command -v "${DETECTED_LANG}" >/dev/null 2>&1 && echo "image default" || echo "${DETECTED_LANG} (not found)"
+            fi ;;
+        *)                    echo "${DETECTED_LANG}" ;;
+    esac
+}
+
 print_runtime_card() {
     local runner_disp="${RUNNER:-auto}"
     if is_placeholder "${RUNNER:-}"; then
         local eff; eff="$(_effective_runner)"
         [ -n "${eff}" ] && runner_disp="auto → ${eff}"
     fi
-    local ver_disp="${RUNTIME_VERSION_RESOLVED:-runtime default}"
+    local ver_disp; ver_disp="$(active_runtime_version)"
 
     printf " ${C_DIM}┌──────────────────────────────────────────────────────────┐${C_RESET}\n"
     print_card_row "Target Language" "${DETECTED_LANG}" "${C_GREEN}"
     print_card_row "Runtime Version" "${ver_disp}" "${C_GREEN}"
     print_card_row "Runner / Engine" "${runner_disp}" "${C_CYAN}"
-    print_card_row "Entry Point"     "${RESOLVED_MAIN} $([ -f "${RESOLVED_MAIN}" ] || echo '(stub created)')" "${C_YELLOW}"
+    print_card_row "Entry Point"     "${RESOLVED_MAIN} $([ -f "${RESOLVED_MAIN}" ] || echo '(missing)')" "${C_YELLOW}"
     print_card_row "Host Platform"   "${PANEL_TYPE:-unknown}" "${C_BLUE}"
     print_card_row "Server UUID"     "${P_SERVER_UUID:-${SERVER_UUID:-${EMERALD_SRV_UUID:-not-provided}}}" "${C_DIM}"
     print_card_row "Memory Tuning"   "${AUTO_TUNE_INFO:-Default}" "${C_MAGENTA}"
@@ -2903,14 +3124,15 @@ construct_run_cmd() {
             elif [ "${RUNNER}" = "tsc" ]; then
                 echo "tsc && node dist/index.js ${EXTRA_ARGS}"
             else
-                if command -v bun >/dev/null 2>&1; then
-                    local bun_watch=""
-                    [ "${DEV_MODE}" = "1" ] && bun_watch="--watch"
-                    echo "bun run ${bun_watch} ${RESOLVED_MAIN} ${EXTRA_ARGS}"
-                elif command -v tsx >/dev/null 2>&1; then
+                # Same order as _effective_runner, whose answer is pinned for later boots
+                if command -v tsx >/dev/null 2>&1; then
                     local tsx_watch=""
                     [ "${DEV_MODE}" = "1" ] && tsx_watch="watch"
                     echo "tsx ${tsx_watch} ${RESOLVED_MAIN} ${EXTRA_ARGS}"
+                elif command -v bun >/dev/null 2>&1; then
+                    local bun_watch=""
+                    [ "${DEV_MODE}" = "1" ] && bun_watch="--watch"
+                    echo "bun run ${bun_watch} ${RESOLVED_MAIN} ${EXTRA_ARGS}"
                 elif command -v ts-node >/dev/null 2>&1; then
                     echo "ts-node ${RESOLVED_MAIN} ${EXTRA_ARGS}"
                 else
@@ -2928,7 +3150,7 @@ construct_run_cmd() {
         deno)
             local deno_watch=""
             [ "${DEV_MODE}" = "1" ] && deno_watch="--watch"
-            echo "deno run -A --unstable ${deno_watch} ${EXTRA_ARGS} ${RESOLVED_MAIN}"
+            echo "deno run -A ${deno_watch} ${EXTRA_ARGS} ${RESOLVED_MAIN}"
             ;;
 
         python|py)
@@ -2952,6 +3174,9 @@ construct_run_cmd() {
         golang|go)
             if [ -f "./server" ]; then
                 echo "./server ${EXTRA_ARGS}"
+            elif [ -f "go.mod" ] && [ -f "${RESOLVED_MAIN}" ] && [ "$(basename "${RESOLVED_MAIN}")" = "main.go" ]; then
+                # The package, not the file: main.go alone cannot see its sibling files
+                echo "go run ./$(dirname "${RESOLVED_MAIN}") ${EXTRA_ARGS}"
             elif [ -f "${RESOLVED_MAIN}" ]; then
                 echo "go run ${RESOLVED_MAIN} ${EXTRA_ARGS}"
             else
@@ -2971,17 +3196,18 @@ construct_run_cmd() {
 
         java|jdk|openjdk)
             local jvm_flags="${JAVA_AUTO_MEM_FLAGS} ${JAVA_AUTO_GC} ${EXTRA_ARGS}"
-            JAR_FOUND=$(ls *.jar 2>/dev/null | head -n1 || true)
+            case "${RESOLVED_MAIN}" in
+                *.jar) JAR_FOUND="${RESOLVED_MAIN}" ;;   # MAIN_FILE names the jar
+                *)     JAR_FOUND=$(ls *.jar 2>/dev/null | head -n1 || true) ;;
+            esac
             if [ -n "${JAR_FOUND}" ]; then
                 echo "java ${jvm_flags} -jar ${JAR_FOUND}"
             elif [ -f "pom.xml" ]; then
                 [ -x "./mvnw" ] && echo "./mvnw spring-boot:run" || echo "mvn spring-boot:run"
             elif [ -f "build.gradle" ] || [ -f "build.gradle.kts" ]; then
                 [ -x "./gradlew" ] && echo "./gradlew bootRun" || echo "gradle bootRun"
-            elif [ -f "Main.java" ]; then
-                echo "java ${jvm_flags} Main.java"
             else
-                echo "java ${jvm_flags} -jar ${MAIN_FILE}"
+                echo "java ${jvm_flags} ${RESOLVED_MAIN}"
             fi
             ;;
 
@@ -3262,6 +3488,10 @@ print_crash_diagnostics() {
     local exit_code="$1"
     [ "${exit_code}" -eq 0 ] && return 0
 
+    # Taken before the report prints: the console mirror would otherwise quote the report itself.
+    local _clog="${WORK_DIR}/.logs/console.log" _tail
+    _tail="$(tail -n 12 "${_clog}" 2>/dev/null)"
+
     _egg_error_log "launcher" "application process crashed with exit code ${exit_code} (lang=${DETECTED_LANG}, cmd=${RUN_CMD})"
 
     # 61-col card, same geometry as the runtime details card (see
@@ -3276,20 +3506,8 @@ print_crash_diagnostics() {
     printf " ${C_DIM}│${C_RESET}  ${C_RED}◆${C_RESET} ${C_BOLD}%-15s${C_RESET} : ${C_RED}%-35s${C_RESET} ${C_DIM}│${C_RESET}\n" "Crash Status" "Exit Code ${exit_code}"
 
     # 2. Active Runtime
-    local runtime_ver="Unknown"
-    case "${DETECTED_LANG}" in
-        nodejs|javascript|js) runtime_ver=$(node -v 2>/dev/null || echo "Node.js (not found)") ;;
-        bun)                  runtime_ver=$(bun -v 2>/dev/null && echo "Bun $(bun -v)" || echo "Bun (not found)") ;;
-        typescript|ts)        runtime_ver=$(tsx -v 2>/dev/null || bun -v 2>/dev/null || node -v 2>/dev/null || echo "TypeScript (not found)") ;;
-        python|py)            runtime_ver=$(python3 --version 2>/dev/null || echo "Python (not found)") ;;
-        golang|go)            runtime_ver=$(go version 2>/dev/null || echo "Go (not found)") ;;
-        rust|rs)              runtime_ver=$(rustc --version 2>/dev/null || echo "Rust (not found)") ;;
-        java)                 runtime_ver=$(java -version 2>&1 | head -n1 || echo "Java (not found)") ;;
-        php)                  runtime_ver=$(php -v 2>/dev/null | head -n1 || echo "PHP (not found)") ;;
-        ruby)                 runtime_ver=$(ruby -v 2>/dev/null || echo "Ruby (not found)") ;;
-        dotnet)               runtime_ver=$(dotnet --version 2>/dev/null || echo ".NET (not found)") ;;
-        *)                    runtime_ver="${DETECTED_LANG}" ;;
-    esac
+    local runtime_ver
+    runtime_ver="$(active_runtime_version)"
     [ "${#runtime_ver}" -gt 35 ] && runtime_ver="${runtime_ver:0:32}..."
     printf " ${C_DIM}│${C_RESET}  ${C_CYAN}◆${C_RESET} ${C_BOLD}%-15s${C_RESET} : ${C_CYAN}%-35s${C_RESET} ${C_DIM}│${C_RESET}\n" "Active Runtime" "${runtime_ver}"
 
@@ -3332,10 +3550,9 @@ print_crash_diagnostics() {
     printf " ${C_RED}${C_BOLD}└──────────────────────────────────────────────────────────┘${C_RESET}\n\n"
 
     # 6. Recent application output (before the crash) for quick diagnosis
-    local _clog="${WORK_DIR}/.logs/console.log"
-    if [ -f "${_clog}" ]; then
+    if [ -n "${_tail}" ]; then
         printf "${C_DIM}  ▼ last 12 console lines before the crash (.logs/console.log):%b\n" "${C_RESET}"
-        tail -n 12 "${_clog}" 2>/dev/null | sed 's/^/  | /'
+        printf '%s\n' "${_tail}" | sed 's/^/  | /'
         printf "\n"
     fi
     log "Full error journal: .logs/launcher-errors.log · console mirror: .logs/console.log"
@@ -3350,7 +3567,7 @@ while [ "${RUN_LOOP}" -eq 1 ]; do
     # process keeps serving between restarts.
     sweep_stray_processes quick
     # Clear any Git Auto-Update restart flag left from a previous run.
-    rm -f "${WORK_DIR}/.logs/.git-restart-pending" 2>/dev/null || true
+    rm -f "${WORK_DIR}/.logs/.git-restart-pending" "${WORK_DIR}/.logs/.health-failed" 2>/dev/null || true
     log "Starting application process..."
     printf "%b>>> %s%b\n\n" "${C_GREEN}${C_BOLD}" "${RUN_CMD}" "${C_RESET}"
 
@@ -3379,7 +3596,10 @@ while [ "${RUN_LOOP}" -eq 1 ]; do
                 done
                 warn "Health check FAILED after ${timeout}s (${url}, last code ${code})."
                 _egg_error_log "launcher" "health check failed: ${url} (last HTTP code ${code}, waited ${timeout}s) - app may not listen on SERVER_PORT"
-                [ "${HEALTH_STRICT:-0}" = "1" ] && exit 1
+                if [ "${HEALTH_STRICT:-0}" = "1" ]; then
+                    : > "${WORK_DIR}/.logs/.health-failed"
+                    terminate_process_tree "${CHILD_PID}" 5   # the main loop turns this into exit 1
+                fi
                 return 0
             }
             local_probe
@@ -3402,6 +3622,11 @@ while [ "${RUN_LOOP}" -eq 1 ]; do
     
     if [ "${RUN_LOOP}" -eq 0 ]; then
         break
+    fi
+
+    if [ -f "${WORK_DIR}/.logs/.health-failed" ]; then
+        rm -f "${WORK_DIR}/.logs/.health-failed"
+        fail "Health check failed and HEALTH_STRICT=1 - stopping the server."
     fi
 
     # Git Auto-Update restart: the watcher synced new commits and stopped the

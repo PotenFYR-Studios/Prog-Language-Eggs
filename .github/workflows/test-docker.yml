@@ -15,6 +15,21 @@ permissions:
   contents: read
 
 jobs:
+  scripts:
+    name: Launcher script tests (no docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [version-test, sync-test]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run ${{ matrix.suite }}
+        run: bash tests/${{ matrix.suite }}.sh
+
   runtimes:
     name: Compile & run every baked language
     runs-on: ubuntu-latest

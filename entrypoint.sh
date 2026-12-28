@@ -93,6 +93,8 @@ _runtime_canon() {
         py|python|python3)                      echo python ;;
         golang|go)                              echo go ;;
         rs|rust|cargo|rustc)                    echo rust ;;
+        java|jdk|openjdk|temurin)               echo java ;;
+        dotnet|csharp|fsharp|vb)                echo dotnet ;;
         *)                                      _pf_lc "$1" ;;
     esac
 }
@@ -457,14 +459,14 @@ apply_conf() {
     local key="$1" val
     val=$(read_conf "${key}") || return 0
     if [ -z "${!key-}" ]; then
-        eval "export ${key}=\"${val}\"" 2>/dev/null || true
+        export "${key}=${val}"   # no eval: values may contain quotes, $ and backticks
     fi
 }
 
 for _key in LANGUAGE RUNNER MAIN_FILE PACKAGE_MANAGER BUILD_COMMAND \
             AUTO_INSTALL_DEPS AUTO_RESTART GIT_REPO GIT_BRANCH \
             GIT_AUTH_TOKEN GIT_AUTO_UPDATE GIT_POLL_SECONDS \
-            CUSTOM_COMMAND CUSTOM_RUNTIME_URL EXTRA_ARGS DEBUG RUNTIME_VERSION LANGUAGE_VERSION \
+            CUSTOM_COMMAND CUSTOM_RUNTIME_URL EXTRA_ARGS DEBUG \
             STARTER_TEMPLATE SERVER_PORT MEMORY_AUTO_TUNE DEV_MODE \
             PRE_RUN_COMMAND POST_RUN_COMMAND CLEAN_BUILD_CACHE AUTO_ENV_INJECT \
             NODE_GYP_SUPPORT EXTRA_RUNTIMES SKIP_RUNTIMES SKIP_PYTHON \
@@ -490,28 +492,47 @@ is_placeholder() {
         *) return 1 ;;
     esac
 }
-for _key in LANGUAGE RUNNER MAIN_FILE RUNTIME_VERSION LANGUAGE_VERSION; do
-    _eval_cur="\${${_key}-}"
-    _cur="$(eval "printf '%s' \"${_eval_cur}\"" 2>/dev/null)"
+# LANGUAGE_VERSION is an alias: it counts when RUNTIME_VERSION is left on a placeholder.
+case "${LANGUAGE_VERSION:-}" in auto-detect|autodetect|Auto-Detect|AUTO-DETECT) LANGUAGE_VERSION="" ;; esac
+if is_placeholder "${RUNTIME_VERSION:-}" && ! is_placeholder "${LANGUAGE_VERSION:-}"; then
+    export RUNTIME_VERSION="${LANGUAGE_VERSION}"
+fi
+
+# version_pin_usable <pin>: pins only ever come from placeholders such as
+# "latest", so a pre-release or a console line in there was written by an older
+# launcher bug, and a pin made for another language means nothing for this one.
+version_pin_usable() {
+    local prev
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || return 1
+    [[ "$1" =~ ^v?[0-9].*[A-Za-z] ]] && return 1
+    prev="$(head -n1 "${ACTIVE_WORK_DIR}/.environments/active" 2>/dev/null | cut -d'|' -f1)"
+    is_placeholder "${LANGUAGE:-}" || [ -z "${prev}" ] || [ "$(_runtime_canon "${prev}")" = "$(_runtime_canon "${LANGUAGE}")" ]
+}
+for _key in LANGUAGE RUNNER MAIN_FILE RUNTIME_VERSION; do
+    _cur="${!_key-}"
     case "${_cur}" in
         auto-detect|autodetect|Auto-Detect|AUTO-DETECT)
             # Explicit re-arm: clear the pin, fall back to the neutral default.
             sed -i "/^${_key}=/d" "${CONF_FILE}" 2>/dev/null || true
             case "${_key}" in
-                RUNTIME_VERSION|LANGUAGE_VERSION) eval "export ${_key}=latest" ;;
-                MAIN_FILE)                        eval "export ${_key}=auto" ;;
-                *)                                eval "export ${_key}=auto" ;;
+                RUNTIME_VERSION) export RUNTIME_VERSION=latest ;;
+                *)               export "${_key}=auto" ;;
             esac
             ;;
         *)
             _pval="$(read_conf "${_key}" 2>/dev/null || true)"
             if [ -n "${_pval}" ] && is_placeholder "${_cur}"; then
-                eval "export ${_key}=\"${_pval}\"" 2>/dev/null || true
+                if [ "${_key}" = "RUNTIME_VERSION" ] && ! version_pin_usable "${_pval}"; then
+                    sed -i "/^RUNTIME_VERSION=/d" "${CONF_FILE}" 2>/dev/null || true
+                    info "Dropped a stale pinned runtime version - resolving '${_cur:-latest}' again."
+                else
+                    export "${_key}=${_pval}"
+                fi
             fi
             ;;
     esac
 done
-unset _key _cur _pval _eval_cur
+unset _key _cur _pval
 
 # -----------------------------------------------------------------------------
 # 5.5 Egg Self-Update Engine (EGG_UPDATE_URL)
@@ -529,6 +550,8 @@ unset _key _cur _pval _eval_cur
 # Failure of any step is non-fatal: the previously installed launcher runs.
 phase "Egg Self-Update"
 EGG_UPDATE_URL="${EGG_UPDATE_URL:-https://raw.githubusercontent.com/PotenFYR-Studios/Prog-Language-Eggs/master/egg-programming-multi.json}"
+# This repository has no "main" branch; panels that stored such a URL never updated.
+EGG_UPDATE_URL="${EGG_UPDATE_URL/Prog-Language-Eggs\/main\//Prog-Language-Eggs/master/}"
 AUTO_UPDATE_EGG="${AUTO_UPDATE_EGG:-1}"
 
 # Persist the defaults so servers created before these variables existed get
@@ -674,6 +697,8 @@ HOST=0.0.0.0
 BIND_ADDRESS=0.0.0.0
 EOF
     else
+        # A last line without a newline would otherwise be glued to "PORT=...".
+        [ -z "$(tail -c1 .env 2>/dev/null)" ] || echo >> .env
         grep -qE "^PORT=" .env && sed -i "s/^PORT=.*/PORT=${ACTIVE_PORT}/" .env || echo "PORT=${ACTIVE_PORT}" >> .env
         grep -qE "^SERVER_PORT=" .env && sed -i "s/^SERVER_PORT=.*/SERVER_PORT=${ACTIVE_PORT}/" .env || echo "SERVER_PORT=${ACTIVE_PORT}" >> .env
         grep -qE "^HOST=" .env || echo "HOST=0.0.0.0" >> .env
@@ -879,7 +904,7 @@ if [ -n "${EXTRA_RUNTIMES:-}" ] && [ "${EXTRA_RUNTIMES}" != "none" ] && [ "${EXT
     for marker in "${_LOGDIR}"/.*.install-ok; do
         [ -f "${marker}" ] && rm -f "${marker}"
     done
-    [ "${_FAILED}" = "0" ] && ok "All companion runtimes installed successfully."
+    [ "${_FAILED}" = "0" ] && ok "All companion runtimes are ready."
     unset _FAILED
 fi
 

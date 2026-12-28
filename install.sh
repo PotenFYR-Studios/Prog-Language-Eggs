@@ -522,7 +522,7 @@ fi
 if [ "${AUTO_INSTALL_DEPS}" = "1" ]; then
     log "Pre-installing dependencies..."
     if [ -f "package.json" ]; then
-        if [ -f "bun.lockb" ] && command -v bun >/dev/null 2>&1; then
+        if { [ -f "bun.lock" ] || [ -f "bun.lockb" ]; } && command -v bun >/dev/null 2>&1; then
             bun install || true
         elif [ -f "pnpm-lock.yaml" ] && command -v pnpm >/dev/null 2>&1; then
             pnpm install || true
