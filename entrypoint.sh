@@ -868,6 +868,7 @@ if [ -n "${EXTRA_RUNTIMES:-}" ] && [ "${EXTRA_RUNTIMES}" != "none" ] && [ "${EXT
     mkdir -p "${_LOGDIR}" 2>/dev/null || true
     OLD_IFS="${IFS}"
     IFS=','
+    _companion_pids=()
     for extra_r in ${EXTRA_RUNTIMES}; do
         IFS="${OLD_IFS}"
         extra_full=$(echo "${extra_r}" | tr -d '[:space:]')
@@ -892,10 +893,12 @@ if [ -n "${EXTRA_RUNTIMES:-}" ] && [ "${EXTRA_RUNTIMES}" != "none" ] && [ "${EXT
                     : >"${_LOGDIR}/.${extra_r}.install-failed"
                 fi
             ) &
+            _companion_pids+=("$!")
         fi
     done
     IFS="${OLD_IFS}"
-    wait
+    # A bare wait would also wait for the console logger, which never exits.
+    [ "${#_companion_pids[@]}" -eq 0 ] || wait "${_companion_pids[@]}" || true
     # Summarize parallel install results
     _FAILED=0
     for marker in "${_LOGDIR}"/.*.install-failed; do

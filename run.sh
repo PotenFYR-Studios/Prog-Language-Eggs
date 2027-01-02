@@ -2451,6 +2451,7 @@ if [ -n "${EXTRA_RUNTIMES:-}" ] && [ "${EXTRA_RUNTIMES}" != "none" ] && [ "${EXT
     log "Configuring companion runtimes in parallel (EXTRA_RUNTIMES='${EXTRA_RUNTIMES}')..."
     OLD_IFS="${IFS}"
     IFS=','
+    _companion_pids=()
     for ext in ${EXTRA_RUNTIMES}; do
         IFS="${OLD_IFS}"
         ext_full=$(echo "${ext}" | tr -d '[:space:]')
@@ -2472,9 +2473,11 @@ if [ -n "${EXTRA_RUNTIMES:-}" ] && [ "${EXTRA_RUNTIMES}" != "none" ] && [ "${EXT
                     : >"${_CLOG}/.${ext}.install-failed"
                 fi
             ) &
+            _companion_pids+=("$!")
         fi
     done
-    wait
+    # A bare wait would also wait for the console logger, which never exits.
+    [ "${#_companion_pids[@]}" -eq 0 ] || wait "${_companion_pids[@]}" || true
     for marker in "${_CLOG}"/.*.install-failed; do
         [ -f "${marker}" ] || continue
         _name="$(basename "${marker}")"; _name="${_name#.}"; _name="${_name%.install-failed}"
