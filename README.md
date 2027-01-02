@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/logo.png" width="88" height="88" alt="Prog-Language-Eggs logo"></p>
+
 <div align="center">
 
 <!-- HEADER BANNER -->
@@ -42,6 +44,16 @@
 </div>
 
 ---
+
+<!-- walkthrough -->
+## Visual walkthrough
+
+Inspect language, runtime and entry-point settings in PotenFYR Nest, then open the panel import guide.
+
+[![Runtime variables followed by import guide](docs/assets/walkthrough.gif)](https://docs.potenfyr.in/repo/prog-language-eggs/)
+
+[1. Runtime variables](docs/assets/preview.png) · [2. Import guide](docs/assets/detail.png) · [Open documentation](https://docs.potenfyr.in/repo/prog-language-eggs/)
+<!-- /walkthrough -->
 
 ## ⚡ Feature Highlights
 
